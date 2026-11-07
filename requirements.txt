@@ -1,0 +1,7 @@
+# Linux x86-64 / Python 3.11 / NVIDIA T4.
+# Install PyTorch first, as shown in README: GemLite's build imports torch.
+--extra-index-url https://download.pytorch.org/whl/cu124
+
+torch==2.6.0+cu124
+triton==3.2.0
+gemlite==0.4.4
