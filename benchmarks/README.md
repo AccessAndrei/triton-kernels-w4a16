@@ -1,6 +1,6 @@
 # Бенчмарки W4A16
 
-CLI `python -m benchmarks` сравнивает FP16 `F.linear` и W4A16 на CUDA. Команды запуска и требования к кернелам описаны в корневом README. [Запуск бенчмарков](../README.md#тесты-и-бенчмарки)
+CLI `python -m benchmarks` сравнивает FP16 `F.linear` и W4A16 на CUDA. Команды запуска и требования к кернелам описаны в корневом README. [Запуск бенчмарков](../README.md#validation-and-benchmarking)
 
 | Режим | Что измеряется | FP16 baseline для GEMM |
 | --- | --- | --- |

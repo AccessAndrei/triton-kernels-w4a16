@@ -11,7 +11,7 @@
 
 ## 2. Получить код и установить зависимости
 
-Клонируй ветку, в которой уже есть [реализации RTN и AWQ](../README.md#реализация-rtn-и-awq). В команде указана `main`. Если kernels лежат в другой ветке, подставь её имя.
+Для запуска требуется ветка с реализованными компонентами выбранного режима. В примере указана `main`. [Точки реализации](../README.md#quantization-pipeline)
 
 ```python
 !git clone --branch main https://github.com/AccessAndrei/triton-kernels-w4a16.git

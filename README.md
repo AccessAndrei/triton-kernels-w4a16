@@ -1,12 +1,12 @@
 # W4A16 Triton Kernels
 
-Каркас W4A16-инференса Llama-3.2-1B для RTN и AWQ с INT4 packed weights и FP16-активациями. `W4Linear` оборачивает общий Triton-кернел в слой PyTorch. Бенчмарки сравнивают FP16 и W4A16 на отдельных проекциях и на всей модели.
+W4A16-инференс Llama-3.2-1B на Triton с INT4 packed weights и FP16-активациями. `W4Linear` оборачивает общий Triton-кернел в слой PyTorch. Бенчмарки сравнивают FP16 baseline с RTN и AWQ на отдельных проекциях и на всей модели.
 
-[Быстрый старт](#быстрый-старт) · [Тесты и бенчмарки](#тесты-и-бенчмарки) · [Реализация RTN и AWQ](#реализация-rtn-и-awq) · [Структура репозитория](#структура-репозитория)
+[Setup](#setup) · [Validation and Benchmarking](#validation-and-benchmarking) · [Quantization Pipeline](#quantization-pipeline) · [Source Tree](#source-tree)
 
-**Текущий статус.** `W4Linear`, PyTorch reference, замена проекций для RTN и раннеры бенчмарков реализованы. GEMM, RTN quantize+pack, INT4 packer и подготовка весов AWQ пока представлены точками входа с `NotImplementedError`.
+**Status.** Доступны `W4Linear`, PyTorch reference, замена проекций для RTN и CLI бенчмарков. Для CUDA-прогонов требуется реализовать GEMM, RTN quantize+pack, INT4 packing и подготовку весов AWQ.
 
-## Быстрый старт
+## Setup
 
 Окружение для запуска на GPU - Linux x86-64, NVIDIA T4 (`sm_75`) и Python 3.12 или 3.13. Зависимости фиксируют PyTorch 2.6.0 с CUDA 12.4 и Triton 3.2.0. Команды выполняются из корня репозитория. [Зависимости](requirements.txt)
 
@@ -30,9 +30,9 @@ weight = dequantize_weight(packed, scales, zeros=8, group_size=8)
 print(weight.tolist())  # [[-4.0, -3.5, -3.0, -2.5, -2.0, -1.5, -1.0, -0.5]]
 ```
 
-## Тесты и бенчмарки
+## Validation and Benchmarking
 
-### Проверка отдельных компонентов
+### Kernel Tests
 
 Для GEMM, INT4 packing и RTN quantize+pack предусмотрены отдельные CUDA-тесты. В тесте GEMM packed weights формируются независимо от `pack_codes`. Результат `linear_w4a16` сравнивается с PyTorch reference для скалярного и группового zero point, включая случаи с `M=1` и неполными тайлами.
 
@@ -50,7 +50,7 @@ python -m unittest -v tests.test_rtn.RTNTests.test_quantize_and_pack_matches_rtn
 
 Для запуска полного набора через `python -m tests` требуются все три компонента. Набор включает проверку инференса небольшой модели Llama с проекциями `W4Linear`.
 
-### GEMM на синтетических весах
+### Synthetic GEMM
 
 Для режима `gemm` требуется реализация `linear_w4a16`. Бенчмарк генерирует packed weights для четырёх типовых размеров проекций Llama. Для каждого размера отчёт содержит latency и ошибку при `M = 128, 512, 2048`, а также размер весов в байтах. Для FP16 baseline и проверки ошибки используется `F.linear` на весах, деквантизованных из тех же INT4-буферов.
 
@@ -59,7 +59,7 @@ mkdir -p results
 python -m benchmarks --mode gemm > results/gemm-t4.json
 ```
 
-### Сравнение FP16 и W4A16 на Llama
+### End-to-End Llama Evaluation
 
 Для полного прогона требуются GEMM и реализация выбранного метода квантизации. Бенчмарк загружает Llama-3.2-1B-Instruct и WikiText-2. В отчёт входят latency проекций, размер весов в байтах, throughput генерации с KV-cache и perplexity. Latency FP16 baseline измеряется на исходных весах. Ошибка W4A16 рассчитывается относительно `F.linear` на деквантизованных весах из тех же INT4-буферов.
 
@@ -71,13 +71,13 @@ python -m benchmarks --mode course --method awq > results/awq-t4.json
 
 AWQ получает калибровочные токены из WikiText-2 train. CLI пишет прогресс в stderr и по завершении выводит JSON в stdout. [Поля JSON-отчёта](results/README.md)
 
-## Реализация RTN и AWQ
+## Quantization Pipeline
 
 1. **Общий GEMM.** Требуется реализация `linear_w4a16(x2d, packed, scales, zeros, group_size)`. `W4Linear` вызывает этот launcher по умолчанию в бенчмарках и в модели. GEMM-тест проверяет его на заранее подготовленных packed weights. [GEMM](w4a16/kernels/gemm.py) · [Тест](tests/test_kernels.py)
 2. **RTN.** Требуется реализация `quantize_pack_symmetric(weight, group_size)`. Функция принимает FP16-веса `[N, K]` и возвращает `(packed, scales, 8)`, где `8` - скалярный zero point. `quantize_model` уже вызывает её для нужных проекций Llama и заменяет их на `W4Linear` с сохранением bias. [RTN](w4a16/methods/rtn/quantize.py) · [Тесты RTN](tests/test_rtn.py)
 3. **AWQ.** Требуются `quantize_model(model, *, group_size, calibration_ids)` и `pack_codes(codes)`. `quantize_model` получает `calibration_ids` как CPU-тензор `torch.long[samples, tokens]`. Подготовка весов включает калибровку, получение INT4-кодов и параметров деквантизации и замену проекций на `W4Linear`. `pack_codes` переводит готовые коды `uint8[N, K]` со значениями `0..15` в общий формат `int32[K/8, N]`. `llama_projection_paths(model)` возвращает пути к четырём attention- и трём MLP-проекциям каждого блока. [AWQ](w4a16/methods/awq/quantize.py) · [Packer](w4a16/kernels/quantize_pack.py) · [Проекции Llama](w4a16/llama.py)
 
-### Общий контракт GEMM
+### Shared GEMM Interface
 
 Для матрицы весов `[N, K]` размеры `K` и `N` соответствуют `in_features` и `out_features`. `M` - число строк активаций. Группы размером `G = group_size` формируются вдоль `K`. Размер `K` должен делиться на `8` и на `G`. Все входные тензоры должны быть contiguous и находиться на одном CUDA-устройстве.
 
@@ -92,7 +92,7 @@ AWQ получает калибровочные токены из WikiText-2 tra
 
 Кернел распаковывает коды внутри GEMM. Zero point вычитается в более широком dtype. Вес деквантизуется по формуле `fp16(fp16(code - zero) * scale)`. GEMM с транспонированной матрицей весов использует FP32 accumulation. Launcher возвращает FP16 `[M, N]`. `W4Linear` приводит вход `[..., K]` к contiguous `[M, K]`, прибавляет bias при его наличии и возвращает результат с shape `[..., N]`. [PyTorch reference](w4a16/reference.py) · [Слой](w4a16/linear.py)
 
-## Структура репозитория
+## Source Tree
 
 ```text
 .
