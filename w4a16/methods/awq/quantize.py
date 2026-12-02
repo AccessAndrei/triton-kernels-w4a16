@@ -1,21 +1,3 @@
-"""Model-level entry point for AWQ.
-
-Ported from the AWQ section of awq_w4a16_llama1b_t4.ipynb. Same algorithm as AutoAWQ / llm-awq, block by block:
-
-1. run the calibration batches up to the block and collect the inputs of its linear layers with hooks;
-2. scale search for layer groups that share an input (q,k,v <- input_layernorm; gate,up <- post_attention_layernorm;
-   down <- up_proj; o <- v_proj only for MHA, skipped for the GQA Llama-3.2-1B as in AutoAWQ): try
-   s = mean|x|^a / mean|w_hat|^(1-a) for a in {0, 0.05, ..., 0.95}, normalise by sqrt(max(s) * min(s)), quantize
-   Q(W * s) / s and compare the module output with FP16. The best s scales the columns of W and divides the
-   previous op (RMSNorm weight or up_proj rows), so the FP16 function of the block does not change;
-3. clipping search (all but q,k): max|w| * (1 - i/20), i < 10, minimising the output error;
-4. the next block sees the outputs of the original FP16 block (as in AutoAWQ).
-
-Afterwards every projection is quantized asymmetrically (group-wise min/max, uint8 zero points) with exactly the math
-the search simulated and replaced by W4Linear. One fused Triton kernel (quantize_pack_asymmetric) computes the group
-statistics, scales, zero points and packed words; the PyTorch path quantize_asymmetric + pack_codes is its reference.
-"""
-
 import gc
 import math
 import statistics
