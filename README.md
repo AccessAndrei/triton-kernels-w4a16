@@ -4,7 +4,7 @@ W4A16-инференс Llama-3.2-1B на Triton с INT4 packed weights и FP16-�
 
 [Setup](#setup) · [Validation and Benchmarking](#validation-and-benchmarking) · [Quantization Pipeline](#quantization-pipeline) · [Source Tree](#source-tree)
 
-**Status.** Доступны `W4Linear`, PyTorch reference, замена проекций для RTN и CLI бенчмарков. Для CUDA-прогонов требуется реализовать GEMM, RTN quantize+pack, INT4 packing и подготовку весов AWQ.
+**Status.** Доступны `W4Linear`, PyTorch reference, CLI бенчмарков, общий GEMM (fused GEMM для `M > 1` и split-K GEMV для `M = 1`), INT4 packing, RTN quantize+pack и AWQ. Кернелы и AWQ перенесены из ноутбука `awq_w4a16_llama1b_t4.ipynb`. RTN-кернел сделан из кернела квантизации ноутбука, но с симметричной сеткой.
 
 ## Setup
 
@@ -46,6 +46,9 @@ python -m unittest -v tests.test_kernels.KernelTests.test_packing_order_and_sign
 
 # RTN quantize+pack
 python -m unittest -v tests.test_rtn.RTNTests.test_quantize_and_pack_matches_rtn_grid
+
+# AWQ: упакованные коды против весов из поиска и калибровка маленькой Llama
+python -m unittest -v tests.test_awq
 ```
 
 Для запуска полного набора через `python -m tests` требуются все три компонента. Набор включает проверку инференса небольшой модели Llama с проекциями `W4Linear`.
@@ -75,7 +78,7 @@ AWQ получает калибровочные токены из WikiText-2 tra
 
 1. **Общий GEMM.** Требуется реализация `linear_w4a16(x2d, packed, scales, zeros, group_size)`. `W4Linear` вызывает этот launcher по умолчанию в бенчмарках и в модели. GEMM-тест проверяет его на заранее подготовленных packed weights. [GEMM](w4a16/kernels/gemm.py) · [Тест](tests/test_kernels.py)
 2. **RTN.** Требуется реализация `quantize_pack_symmetric(weight, group_size)`. Функция принимает FP16-веса `[N, K]` и возвращает `(packed, scales, 8)`, где `8` - скалярный zero point. `quantize_model` уже вызывает её для нужных проекций Llama и заменяет их на `W4Linear` с сохранением bias. [RTN](w4a16/methods/rtn/quantize.py) · [Тесты RTN](tests/test_rtn.py)
-3. **AWQ.** Требуются `quantize_model(model, *, group_size, calibration_ids)` и `pack_codes(codes)`. `quantize_model` получает `calibration_ids` как CPU-тензор `torch.long[samples, tokens]`. Подготовка весов включает калибровку, получение INT4-кодов и параметров деквантизации и замену проекций на `W4Linear`. `pack_codes` переводит готовые коды `uint8[N, K]` со значениями `0..15` в общий формат `int32[K/8, N]`. `llama_projection_paths(model)` возвращает пути к четырём attention- и трём MLP-проекциям каждого блока. [AWQ](w4a16/methods/awq/quantize.py) · [Packer](w4a16/kernels/quantize_pack.py) · [Проекции Llama](w4a16/llama.py)
+3. **AWQ.** Требуются `quantize_model(model, *, group_size, calibration_ids)` и `pack_codes(codes)`. `quantize_model` получает `calibration_ids` как CPU-тензор `torch.long[samples, tokens]`. Подготовка весов включает калибровку, получение INT4-кодов и параметров деквантизации и замену проекций на `W4Linear`. `pack_codes` переводит готовые коды `uint8[N, K]` со значениями `0..15` в общий формат `int32[K/8, N]`. `llama_projection_paths(model)` возвращает пути к четырём attention- и трём MLP-проекциям каждого блока. Реализация повторяет AutoAWQ: поиск масштабов по сетке из 20 точек, поиск клиппинга, асимметричные коды с zero points `uint8 [K/G, N]`. Гиперпараметры собраны в `AWQConfig`. [AWQ](w4a16/methods/awq/quantize.py) · [Packer](w4a16/kernels/quantize_pack.py) · [Проекции Llama](w4a16/llama.py)
 
 ### Shared GEMM Interface
 
@@ -121,6 +124,7 @@ AWQ получает калибровочные токены из WikiText-2 tra
 │   ├── __main__.py                  # Запуск unittest discovery с проверкой CUDA
 │   ├── test_kernels.py              # INT4 packing, GEMM, PyTorch reference и W4Linear
 │   ├── test_rtn.py                  # RTN quantize+pack и инференс маленькой Llama
+│   ├── test_awq.py                  # Упаковка AWQ-кодов и калибровка маленькой Llama
 │   └── test_benchmarks.py           # CLI, latency, размер весов, генерация и perplexity
 ├── pyproject.toml                    # Метаданные Python-пакета
 └── requirements.txt                 # Зависимости для запуска на T4
