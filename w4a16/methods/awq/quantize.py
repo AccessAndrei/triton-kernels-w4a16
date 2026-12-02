@@ -12,7 +12,8 @@ Ported from the AWQ section of awq_w4a16_llama1b_t4.ipynb. Same algorithm as Aut
 4. the next block sees the outputs of the original FP16 block (as in AutoAWQ).
 
 Afterwards every projection is quantized asymmetrically (group-wise min/max, uint8 zero points) with exactly the math
-the search simulated, packed by the shared Triton packer and replaced by W4Linear.
+the search simulated and replaced by W4Linear. One fused Triton kernel (quantize_pack_asymmetric) computes the group
+statistics, scales, zero points and packed words; the PyTorch path quantize_asymmetric + pack_codes is its reference.
 """
 
 import gc
@@ -26,9 +27,12 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from w4a16.kernels.quantize_pack import pack_codes
 from w4a16.linear import W4Linear
 from w4a16.llama import llama_projection_paths
+
+
+import triton
+import triton.language as tl
 
 
 @dataclass(frozen=True)
@@ -70,7 +74,7 @@ def quantize_asymmetric(weight: Tensor, group_size: int) -> tuple[Tensor, Tensor
     """W [N, K] -> codes uint8 [N, K] in 0..15, scales FP16 [K/G, N], zero points uint8 [K/G, N].
 
     The same math as pseudo_quantize_tensor (the notebook's ref_quantize_w4), so the packed layer reproduces the
-    weights the search evaluated.
+    weights the search evaluated. Together with pack_codes it is the PyTorch reference of quantize_pack_asymmetric.
     """
     n, k = weight.shape
     wg = weight.float().reshape(n, k // group_size, group_size)
@@ -84,6 +88,68 @@ def quantize_asymmetric(weight: Tensor, group_size: int) -> tuple[Tensor, Tensor
         scales.T.contiguous(),
         zeros.T.contiguous().to(torch.uint8),
     )
+
+
+@triton.jit
+def quantize_pack_asymmetric_kernel(
+    w_ptr, qw_ptr, s_ptr, z_ptr,
+    N, stride_wn, stride_wk,
+    GROUP: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    g = tl.program_id(1)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    row_ptr = w_ptr + offs_n[:, None] * stride_wn
+
+    # --- group statistics -> scale / zero point ---
+    offs_k = g * GROUP + tl.arange(0, GROUP)
+    w = tl.load(row_ptr + offs_k[None, :] * stride_wk, mask=mask_n[:, None], other=0.0).to(tl.float32)
+    w_max = tl.max(w, axis=1)
+    w_min = tl.min(w, axis=1)
+    rng = tl.maximum(w_max - w_min, 1e-5)
+    scale = rng * (1.0 / 15.0)
+    scale = scale.to(tl.float16).to(tl.float32)  # exactly the value that is stored
+    zf = tl.div_rn(-w_min, scale)
+    zero = tl.minimum(tl.maximum(tl.floor(zf + 0.5), 0.0), 15.0)
+    tl.store(s_ptr + g * N + offs_n, scale.to(tl.float16), mask=mask_n)
+    tl.store(z_ptr + g * N + offs_n, zero.to(tl.uint8), mask=mask_n)
+
+    # --- quantize + pack: word j of the group holds k = 8j..8j+7, nibble i at bits 4i..4i+3 ---
+    offs_j = tl.arange(0, GROUP // 8)
+    packed = tl.zeros((BLOCK_N, GROUP // 8), dtype=tl.int32)
+    for i in tl.static_range(8):
+        kk = g * GROUP + offs_j * 8 + i
+        wi = tl.load(row_ptr + kk[None, :] * stride_wk, mask=mask_n[:, None], other=0.0).to(tl.float32)
+        qf = tl.div_rn(wi, scale[:, None] + tl.zeros_like(wi))
+        q = tl.minimum(tl.maximum(tl.floor(qf + 0.5) + zero[:, None], 0.0), 15.0).to(tl.int32)
+        packed = packed | (q << (4 * i))
+    rows = g * (GROUP // 8) + offs_j
+    tl.store(qw_ptr + rows[None, :] * N + offs_n[:, None], packed, mask=mask_n[:, None])
+
+
+def quantize_pack_asymmetric(weight: Tensor, group_size: int) -> tuple[Tensor, Tensor, Tensor]:
+    if weight.dim() != 2 or not weight.is_cuda or weight.dtype not in (torch.float16, torch.float32):
+        raise ValueError(
+            f"expected a CUDA FP16/FP32 weight [N, K], got {weight.dtype} {tuple(weight.shape)} on {weight.device}"
+        )
+    n, k = weight.shape
+    if group_size < 8 or group_size & (group_size - 1) or k % group_size:
+        raise ValueError(f"group_size={group_size} must be a power of two >= 8 that divides K={k}")
+    if n and k and (n - 1) * weight.stride(0) + (k - 1) * weight.stride(1) >= 2**31:
+        raise ValueError(f"weight {tuple(weight.shape)} with strides {weight.stride()} needs 64-bit offsets")
+    packed = torch.empty((k // 8, n), dtype=torch.int32, device=weight.device)
+    scales = torch.empty((k // group_size, n), dtype=torch.float16, device=weight.device)
+    zeros = torch.empty((k // group_size, n), dtype=torch.uint8, device=weight.device)
+    if n and k:
+        block_n = max(8, min(32, 4096 // group_size))  # tile BLOCK_N x G of at most 4096 values (G=128: 32 rows)
+        grid = (triton.cdiv(n, block_n), k // group_size)
+        with torch.cuda.device(weight.device):
+            quantize_pack_asymmetric_kernel[grid](
+                weight, packed, scales, zeros, n, weight.stride(0), weight.stride(1),
+                GROUP=group_size, BLOCK_N=block_n, num_warps=4,
+            )
+    return packed, scales, zeros
 
 
 # ----------------------------- calibration -----------------------------
@@ -379,15 +445,16 @@ def _check_layer(path: str, linear: nn.Linear, layer: W4Linear, group_size: int)
 
 @torch.no_grad()
 def _replace_projections(model: nn.Module, group_size: int, check: bool = True) -> None:
-    """Quantize every projection, pack the codes and swap in W4Linear (the notebook's replace_linears_with_w4)."""
+    """Quantize + pack every projection with the fused kernel and swap in W4Linear (the notebook's
+    replace_linears_with_w4)."""
     for path in llama_projection_paths(model):
         linear = model.get_submodule(path)
-        codes, scales, zeros = quantize_asymmetric(linear.weight, group_size)
-        layer = W4Linear(pack_codes(codes), scales, zeros, group_size, bias=linear.bias).train(linear.training)
+        packed, scales, zeros = quantize_pack_asymmetric(linear.weight, group_size)
+        layer = W4Linear(packed, scales, zeros, group_size, bias=linear.bias).train(linear.training)
         if check and path.startswith("model.layers.0."):
             _check_layer(path, linear, layer, group_size)
         model.set_submodule(path, layer)
-        del linear, codes
+        del linear
     _free_memory()
 
 
