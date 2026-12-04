@@ -39,13 +39,17 @@ class AWQConfig:
 def pseudo_quantize_tensor(w: Tensor, group_size: int) -> Tensor:
     """Quantize -> dequantize with exactly the packed-weight math (used inside the AWQ search). Groups = last-dim chunks.
 
-    s = max(max(w) - min(w), 1e-5) / 15 stored in FP16, z = clamp(floor(-min(w) / s + 0.5), 0, 15),
+    The quantization range always contains 0: hi = max(max(w), 0), lo = min(min(w), 0).
+    s = max(hi - lo, 1e-5) * fp32(1 / 15) stored in FP16, z = clamp(floor(-lo / s + 0.5), 0, 15),
     q = clamp(floor(w / s + 0.5) + z, 0, 15), w_hat = fp16((q - z) * s).
+    Without the 0 an all-positive group got z = 0 with codes far above 15 (saturated at 15 * s = max - min), an
+    all-negative group z > 15 (saturated at 0) and a constant group collapsed to ~1e-5. Groups with both signs are
+    unchanged.
     """
     shape, dtype = w.shape, w.dtype
     wg = w.float().reshape(-1, group_size)
-    w_max, w_min = wg.amax(1, keepdim=True), wg.amin(1, keepdim=True)
-    sf = ((w_max - w_min).clamp(min=1e-5) / 15.0).to(torch.float16).float()
+    w_max, w_min = wg.amax(1, keepdim=True).clamp(min=0), wg.amin(1, keepdim=True).clamp(max=0)
+    sf = ((w_max - w_min).clamp(min=1e-5) * (1.0 / 15.0)).to(torch.float16).float()  # = CUDA's x / 15.0, on any device
     zero = torch.clamp(torch.floor(-w_min / sf + 0.5), 0, 15)
     q = torch.clamp(torch.floor(wg / sf + 0.5) + zero, 0, 15)
     return ((q - zero) * sf).reshape(shape).to(dtype)
@@ -60,8 +64,8 @@ def quantize_asymmetric(weight: Tensor, group_size: int) -> tuple[Tensor, Tensor
     """
     n, k = weight.shape
     wg = weight.float().reshape(n, k // group_size, group_size)
-    w_max, w_min = wg.amax(-1), wg.amin(-1)
-    scales = ((w_max - w_min).clamp(min=1e-5) / 15.0).to(torch.float16)
+    w_max, w_min = wg.amax(-1).clamp(min=0), wg.amin(-1).clamp(max=0)  # the range contains 0
+    scales = ((w_max - w_min).clamp(min=1e-5) * (1.0 / 15.0)).to(torch.float16)
     sf = scales.float()
     zeros = torch.clamp(torch.floor(-w_min / sf + 0.5), 0, 15)
     codes = torch.clamp(torch.floor(wg / sf[..., None] + 0.5) + zeros[..., None], 0, 15)
@@ -87,8 +91,8 @@ def quantize_pack_asymmetric_kernel(
     # --- group statistics -> scale / zero point ---
     offs_k = g * GROUP + tl.arange(0, GROUP)
     w = tl.load(row_ptr + offs_k[None, :] * stride_wk, mask=mask_n[:, None], other=0.0).to(tl.float32)
-    w_max = tl.max(w, axis=1)
-    w_min = tl.min(w, axis=1)
+    w_max = tl.maximum(tl.max(w, axis=1), 0.0)  # the range contains 0, as in pseudo_quantize_tensor
+    w_min = tl.minimum(tl.min(w, axis=1), 0.0)
     rng = tl.maximum(w_max - w_min, 1e-5)
     scale = rng * (1.0 / 15.0)
     scale = scale.to(tl.float16).to(tl.float32)  # exactly the value that is stored
@@ -344,9 +348,16 @@ def awq_apply_clip(lin, max_val):
 
 
 @torch.no_grad()
-def awq_calibrate_model_(model: nn.Module, calibration_ids: Tensor, group_size: int, cfg: AWQConfig) -> list[dict]:
+def awq_calibrate_model_(
+    model: nn.Module, calibration_ids: Tensor, group_size: int, cfg: AWQConfig, scales_out: dict | None = None
+) -> list[dict]:
     """AWQ calibration in place (the notebook's awq_quantize_model_): searches & applies scales and clipping to the
-    fp16 decoder layers. Weights stay fp16 here; int4 packing is done afterwards by _replace_projections()."""
+    fp16 decoder layers. Weights stay fp16 here; int4 packing is done afterwards by replace_projections_asymmetric().
+
+    If scales_out is a dict, it receives the applied scales as CPU fp32 tensors: scales_out["input"][path] = s for
+    every projection whose input channels were multiplied by s, scales_out["output"][path] = s for every Linear
+    whose output channels were divided by s (the `prev` of a group). The FP16-equivalent weight of a projection is then
+    diag(output s) @ W @ diag(1 / input s), which is what the quantization error must be measured against."""
     gs, B = group_size, cfg.calib_batch
     if calibration_ids.dim() != 2 or calibration_ids.shape[0] % B:
         raise ValueError(f"calibration_ids must be [samples, tokens] with samples divisible by {B}, "
@@ -364,11 +375,17 @@ def awq_calibrate_model_(model: nn.Module, calibration_ids: Tensor, group_size: 
         def attn_fn(c, _sa=sa):
             return _first(_sa(hidden_states=c, **attn_kw))
 
-        groups = [dict(name="qkv", prev=layer.input_layernorm, linears=[sa.q_proj, sa.k_proj, sa.v_proj], feat="qkv", fn=attn_fn)]
+        groups = [dict(name="qkv", prev="input_layernorm", linears=["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+                       feat="qkv", fn=attn_fn)]
         if sa.v_proj.weight.shape == sa.o_proj.weight.shape:  # MHA only (Llama-3.2-1B is GQA -> skipped, as in AutoAWQ)
-            groups.append(dict(name="o", prev=sa.v_proj, linears=[sa.o_proj], feat="o", fn=sa.o_proj))
-        groups.append(dict(name="gate_up", prev=layer.post_attention_layernorm, linears=[mlp.gate_proj, mlp.up_proj], feat="gate_up", fn=mlp))
-        groups.append(dict(name="down", prev=mlp.up_proj, linears=[mlp.down_proj], feat="down", fn=mlp.down_proj))
+            groups.append(dict(name="o", prev="self_attn.v_proj", linears=["self_attn.o_proj"], feat="o", fn=sa.o_proj))
+        groups.append(dict(name="gate_up", prev="post_attention_layernorm", linears=["mlp.gate_proj", "mlp.up_proj"],
+                           feat="gate_up", fn=mlp))
+        groups.append(dict(name="down", prev="mlp.up_proj", linears=["mlp.down_proj"], feat="down", fn=mlp.down_proj))
+        for g in groups:
+            g["prev_path"], g["linear_paths"] = g["prev"], g["linears"]
+            g["prev"] = layer.get_submodule(g["prev"])
+            g["linears"] = [layer.get_submodule(path) for path in g["linears"]]
 
         rec = dict(layer=li)
         found = []
@@ -383,6 +400,13 @@ def awq_calibrate_model_(model: nn.Module, calibration_ids: Tensor, group_size: 
         for g, s in found:  # 2) apply scales
             awq_apply_scale(g["prev"], g["linears"], s)
             feat_scale[g["feat"]] = s
+            if scales_out is not None:
+                prefix = f"model.layers.{li}."
+                s_cpu = s.detach().float().cpu()
+                for path in g["linear_paths"]:
+                    scales_out.setdefault("input", {})[prefix + path] = s_cpu
+                if isinstance(g["prev"], nn.Linear):
+                    scales_out.setdefault("output", {})[prefix + g["prev_path"]] = s_cpu
         if cfg.apply_clip:  # 3) clipping (q/k skipped as in AutoAWQ)
             shrink = []
             for path, feat in (("self_attn.v_proj", "qkv"), ("self_attn.o_proj", "o"), ("mlp.gate_proj", "gate_up"),
@@ -426,9 +450,9 @@ def _check_layer(path: str, linear: nn.Linear, layer: W4Linear, group_size: int)
 
 
 @torch.no_grad()
-def _replace_projections(model: nn.Module, group_size: int, check: bool = True) -> None:
-    """Quantize + pack every projection with the fused kernel and swap in W4Linear (the notebook's
-    replace_linears_with_w4)."""
+def replace_projections_asymmetric(model: nn.Module, group_size: int, check: bool = True) -> None:
+    """Quantize + pack every projection with the fused asymmetric kernel and swap in W4Linear (the notebook's
+    replace_linears_with_w4). Used by AWQ after calibration and, on the original weights, by asymmetric RTN."""
     for path in llama_projection_paths(model):
         linear = model.get_submodule(path)
         packed, scales, zeros = quantize_pack_asymmetric(linear.weight, group_size)
@@ -440,9 +464,17 @@ def _replace_projections(model: nn.Module, group_size: int, check: bool = True) 
     _free_memory()
 
 
+_replace_projections = replace_projections_asymmetric  # previous name
+
+
 def quantize_model(
     model: nn.Module, *, group_size: int, calibration_ids: Tensor, config: AWQConfig = AWQConfig()
-) -> None:
-    """Calibrate with token IDs and replace Llama projections in place."""
-    awq_calibrate_model_(model, calibration_ids, group_size, config)
-    _replace_projections(model, group_size)
+) -> dict:
+    """Calibrate with token IDs and replace Llama projections in place.
+
+    Returns {"input_scales", "output_scales", "layers"}: the applied AWQ scales per projection path (CPU fp32, see
+    awq_calibrate_model_) and the per-layer search log (scalars only)."""
+    scales: dict = {}
+    log = awq_calibrate_model_(model, calibration_ids, group_size, config, scales_out=scales)
+    replace_projections_asymmetric(model, group_size)
+    return {"input_scales": scales.get("input", {}), "output_scales": scales.get("output", {}), "layers": log}

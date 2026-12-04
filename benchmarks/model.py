@@ -1,5 +1,6 @@
 """Measure generation speed and perplexity of an already loaded causal LM."""
 
+import gc
 import math
 from typing import NamedTuple
 
@@ -46,15 +47,25 @@ def benchmark_generation(
     new_tokens: int = 128,
     warmup: int = 5,
     repeats: int = 20,
-) -> dict[str, float]:
+) -> dict[str, float | int]:
     """Measure an eval-mode HF Llama on one unpadded CUDA prompt [1, P].
 
     The prefill emits the first token. The remaining tokens reuse the KV cache.
     All rates are medians of per-request tokens/second. Use at least two
     new tokens and one timed request.
+
+    The *_bytes keys cover the timed requests only: the warmup, which also
+    runs kernel autotuning and tuning, ends with an emptied allocator cache
+    and reset peak statistics.
     """
     for _ in range(warmup):
         _time_generation(model, prompt_ids, new_tokens)
+    device = prompt_ids.device
+    gc.collect()
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(device)
+    allocated_before = torch.cuda.memory_allocated(device)
     samples = [_time_generation(model, prompt_ids, new_tokens) for _ in range(repeats)]
     ttft, decode, e2e = torch.tensor(samples, device="cpu", dtype=torch.float64).T
     tpot = decode / (new_tokens - 1)
@@ -66,6 +77,9 @@ def benchmark_generation(
     metrics["prefill_tokens_per_s"] = torch.quantile(1000 * prompt_ids.size(1) / ttft, 0.5).item()
     metrics["decode_tokens_per_s"] = torch.quantile(1000 / tpot, 0.5).item()
     metrics["output_tokens_per_s"] = torch.quantile(1000 * new_tokens / e2e, 0.5).item()
+    metrics["allocated_before_bytes"] = allocated_before
+    metrics["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+    metrics["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(device)
     return metrics
 
 

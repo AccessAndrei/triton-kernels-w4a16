@@ -1,8 +1,12 @@
-"""Symmetric round-to-nearest quantization for the shared INT4 layout.
+"""Round-to-nearest quantization for the shared INT4 layout.
 
-The Triton kernel follows quantize_pack_w4_kernel from awq_w4a16_llama1b_t4.ipynb (one program = BLOCK_N rows x one
-group, IEEE division, packing loop over the eight nibbles) but uses the symmetric grid of this repository instead of
-the notebook's asymmetric min/max grid: scale = absmax / 7, signed codes in [-7, 7] rounded half to even, offset 8.
+Symmetric RTN (method "rtn"): the Triton kernel follows quantize_pack_w4_kernel from awq_w4a16_llama1b_t4.ipynb (one
+program = BLOCK_N rows x one group, IEEE division, packing loop over the eight nibbles) but uses the symmetric grid of
+this repository instead of the notebook's asymmetric min/max grid: scale = absmax / 7, signed codes in [-7, 7] rounded
+half to even, offset 8.
+
+Asymmetric RTN (method "rtn_asym"): min/max groups with a uint8 zero point, i.e. AWQ's fused quantize+pack kernel
+applied to the original weights, without activation-aware scaling and without clipping.
 """
 
 import torch
@@ -112,3 +116,14 @@ def quantize_model(model: nn.Module, *, group_size: int) -> None:
 
     for path, replacement in replacements.items():
         model.set_submodule(path, replacement)
+
+
+@no_grad()
+def quantize_model_asymmetric(model: nn.Module, *, group_size: int) -> None:
+    """Prepare asymmetric RTN weights and replace the Llama projections in place.
+
+    Reuses AWQ's quantize_pack_asymmetric kernel (scale = (max - min) / 15 over a range that contains 0, zero point
+    uint8 [K/G, N]), so the stored buffers are exactly what AWQ would store with all scales 1 and no clipping."""
+    from w4a16.methods.awq.quantize import replace_projections_asymmetric  # imports Triton unconditionally
+
+    replace_projections_asymmetric(model, group_size)

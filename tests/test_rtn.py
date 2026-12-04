@@ -7,7 +7,8 @@ from transformers import LlamaConfig, LlamaForCausalLM
 from tests.test_kernels import GROUP_SIZE, pack_reference
 from w4a16.linear import W4Linear
 from w4a16.llama import llama_projection_paths
-from w4a16.methods import quantize_model
+from w4a16.methods import METHODS, quantize_model
+from w4a16.methods.awq.quantize import quantize_pack_asymmetric
 from w4a16.methods.rtn.quantize import quantize_pack_symmetric
 from w4a16.reference import dequantize_weight
 
@@ -63,4 +64,30 @@ class RTNTests(unittest.TestCase):
             ids = torch.arange(5, device="cuda")[None]
             logits = model(input_ids=ids, use_cache=False).logits
         self.assertEqual(logits.shape, (1, 5, config.vocab_size))
+        self.assertTrue(torch.isfinite(logits).all())
+
+    def test_asymmetric_rtn_stores_the_awq_kernel_buffers_of_the_original_weights(self) -> None:
+        config = LlamaConfig(
+            vocab_size=32, hidden_size=128, intermediate_size=256,
+            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+            tie_word_embeddings=True,
+        )
+        torch.manual_seed(0)
+        model = LlamaForCausalLM(config).cuda().half().eval()
+        paths = llama_projection_paths(model)
+        expected = {path: quantize_pack_asymmetric(model.get_submodule(path).weight, GROUP_SIZE) for path in paths}
+        info: dict = {}
+
+        self.assertIn("rtn_asym", METHODS)
+        self.assertIs(quantize_model(model, method="rtn_asym", info=info), model)
+
+        self.assertEqual(info, {"method": "rtn_asym", "group_size": GROUP_SIZE})
+        for path in paths:  # no activation-aware scaling, no clipping: exactly the kernel's buffers
+            layer = model.get_submodule(path)
+            self.assertIsInstance(layer, W4Linear)
+            self.assertFalse(layer.training)
+            for name, value in zip(("packed", "scales", "zeros"), expected[path]):
+                torch.testing.assert_close(getattr(layer, name), value, rtol=0, atol=0, msg=f"{path}.{name}")
+        with torch.inference_mode():
+            logits = model(input_ids=torch.arange(5, device="cuda")[None], use_cache=False).logits
         self.assertTrue(torch.isfinite(logits).all())

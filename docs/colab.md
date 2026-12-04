@@ -23,20 +23,30 @@
 
 ## 3. Запустить бенчмарк
 
-Синтетический прогон требует реализации GEMM. В JSON сохраняются latency, ошибка и размер весов для четырёх размеров проекций Llama-3.2-1B.
+Синтетический прогон требует реализации GEMM. В JSON сохраняются latency, ошибка и размер весов для четырёх размеров проекций Llama-3.2-1B при `M` из `--rows`, со скалярным и групповым zero point (`--zero-point`).
 
 ```python
 !mkdir -p results
 !.venv/bin/python -m benchmarks --mode gemm > results/gemm-t4.json
 ```
 
-Полный прогон загружает Llama-3.2-1B-Instruct и WikiText-2. В JSON записываются latency и ошибка GEMM, throughput генерации, perplexity и размер весов для FP16 и W4A16.
+Полный прогон загружает Llama-3.2-1B-Instruct и WikiText-2. В JSON записываются latency и ошибка GEMM, ошибка квантизации, throughput генерации, perplexity, размер весов и память для FP16 и W4A16. `--method dense` измеряет только FP16.
 
 ```python
+!.venv/bin/python -m benchmarks --mode course --method dense > results/dense-t4.json
 !.venv/bin/python -m benchmarks --mode course --method rtn > results/rtn-t4.json
+!.venv/bin/python -m benchmarks --mode course --method rtn_asym > results/rtn-asym-t4.json
 !.venv/bin/python -m benchmarks --mode course --method awq > results/awq-t4.json
 ```
 
-Для каждого полного прогона требуется реализация соответствующего метода. Прогресс отображается в выводе ячейки. JSON можно скачать через панель **Файлы** в Colab. [Поля JSON-отчёта](../results/README.md)
+Для каждого полного прогона требуется реализация соответствующего метода. `--repeats 3` повторяет каждый замер времени три раза в одном процессе. Прогресс отображается в выводе ячейки. JSON можно скачать через панель **Файлы** в Colab. [Поля JSON-отчёта](../results/README.md)
+
+Сводка отчётов в Markdown-таблицах, включая before/after для отчётов `--mode gemm` разных коммитов:
+
+```python
+!.venv/bin/python -m benchmarks.summary results/*.json --json results/summary.json
+```
+
+[Сводка и A/B](../README.md#summary-and-ab) · [Профилирование](profiling.md)
 
 Для полного набора тестов `!.venv/bin/python -m tests` требуются GEMM, INT4 packing и RTN quantize+pack.
