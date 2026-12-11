@@ -10,67 +10,58 @@ applied to the original weights, without activation-aware scaling and without cl
 """
 
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor, nn, no_grad
+from triton.language.extra import libdevice
 
 from w4a16.linear import W4Linear
 from w4a16.llama import llama_projection_paths
-
-try:
-    import triton
-    import triton.language as tl
-except ImportError:  # CPU-only checkout: the package still imports, quantization raises
-    triton = tl = None
-else:
-    try:
-        from triton.language.extra import libdevice
-    except ImportError:  # Triton builds without the backend-dispatching module
-        from triton.language.extra.cuda import libdevice
+from w4a16.methods.awq.quantize import replace_projections_asymmetric
 
 
-if triton is not None:
+@triton.jit
+def quantize_pack_symmetric_kernel(
+    w_ptr, qw_ptr, s_ptr,
+    N, stride_wn, stride_wk,
+    GROUP: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    """One program = BLOCK_N rows of W x one quantization group (GROUP consecutive input channels).
+    W[N, K] -> qweight[K//8, N] int32 (signed code + 8), scales[K//G, N] fp16."""
+    pid_n = tl.program_id(0)
+    g = tl.program_id(1)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    mask_n = offs_n < N
+    row_ptr = w_ptr + offs_n[:, None] * stride_wn
 
-    @triton.jit
-    def quantize_pack_symmetric_kernel(
-        w_ptr, qw_ptr, s_ptr,
-        N, stride_wn, stride_wk,
-        GROUP: tl.constexpr, BLOCK_N: tl.constexpr,
-    ):
-        """One program = BLOCK_N rows of W x one quantization group (GROUP consecutive input channels).
-        W[N, K] -> qweight[K//8, N] int32 (signed code + 8), scales[K//G, N] fp16."""
-        pid_n = tl.program_id(0)
-        g = tl.program_id(1)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask_n = offs_n < N
-        row_ptr = w_ptr + offs_n[:, None] * stride_wn
+    # --- group statistics -> scale ---
+    offs_k = g * GROUP + tl.arange(0, GROUP)
+    w = tl.load(row_ptr + offs_k[None, :] * stride_wk, mask=mask_n[:, None], other=0.0).to(tl.float32)
+    absmax = tl.max(tl.abs(w), axis=1)
+    scale = tl.div_rn(absmax, 7.0)  # IEEE division, as in torch
+    scale = tl.minimum(tl.maximum(scale, 5.9604644775390625e-08), 9352.0)  # [2**-24, 9352]
+    scale = tl.where(absmax == 0.0, 1.0, scale).to(tl.float16)  # all-zero group -> scale 1
+    tl.store(s_ptr + g * N + offs_n, scale, mask=mask_n)
+    scale = scale.to(tl.float32)  # exactly the value that is stored
 
-        # --- group statistics -> scale ---
-        offs_k = g * GROUP + tl.arange(0, GROUP)
-        w = tl.load(row_ptr + offs_k[None, :] * stride_wk, mask=mask_n[:, None], other=0.0).to(tl.float32)
-        absmax = tl.max(tl.abs(w), axis=1)
-        scale = tl.div_rn(absmax, tl.zeros_like(absmax) + 7.0)  # IEEE division, as in torch
-        scale = tl.minimum(tl.maximum(scale, 5.9604644775390625e-08), 9352.0)  # [2**-24, 9352]
-        scale = tl.where(absmax == 0.0, 1.0, scale).to(tl.float16)  # all-zero group -> scale 1
-        tl.store(s_ptr + g * N + offs_n, scale, mask=mask_n)
-        scale = scale.to(tl.float32)  # exactly the value that is stored
-
-        # --- quantize + pack: word j of the group holds k = 8j..8j+7, nibble i at bits 4i..4i+3 ---
-        offs_j = tl.arange(0, GROUP // 8)
-        packed = tl.zeros((BLOCK_N, GROUP // 8), dtype=tl.int32)
-        for i in tl.static_range(8):
-            kk = g * GROUP + offs_j * 8 + i
-            wi = tl.load(row_ptr + kk[None, :] * stride_wk, mask=mask_n[:, None], other=0.0).to(tl.float32)
-            qf = tl.div_rn(wi, scale[:, None] + tl.zeros_like(wi))
-            # round half to even (as torch.round), clamp to [-7, 7], then the offset 8 -> codes 1..15
-            q = tl.minimum(tl.maximum(libdevice.nearbyint(qf), -7.0), 7.0) + 8.0
-            packed = packed | (q.to(tl.int32) << (4 * i))
-        rows = g * (GROUP // 8) + offs_j
-        tl.store(qw_ptr + rows[None, :] * N + offs_n[:, None], packed, mask=mask_n[:, None])
+    # --- quantize + pack: word j of the group holds k = 8j..8j+7, nibble i at bits 4i..4i+3 ---
+    offs_j = tl.arange(0, GROUP // 8)
+    packed = tl.zeros((BLOCK_N, GROUP // 8), dtype=tl.int32)
+    for i in tl.static_range(8):
+        kk = g * GROUP + offs_j * 8 + i
+        wi = tl.load(row_ptr + kk[None, :] * stride_wk, mask=mask_n[:, None], other=0.0).to(tl.float32)
+        qf = tl.div_rn(wi, scale[:, None])
+        # round half to even (as torch.round), clamp to [-7, 7], then the offset 8 -> codes 1..15
+        q = tl.minimum(tl.maximum(libdevice.nearbyint(qf), -7.0), 7.0) + 8.0
+        packed = packed | (q.to(tl.int32) << (4 * i))
+    rows = g * (GROUP // 8) + offs_j
+    tl.store(qw_ptr + rows[None, :] * N + offs_n[:, None], packed, mask=mask_n[:, None])
 
 
 def quantize_pack_symmetric(
     weight: Tensor, group_size: int
 ) -> tuple[Tensor, Tensor, int]:
-    """Quantize a contiguous CUDA FP16 weight [N, K] in symmetric groups along K.
+    """Quantize CUDA FP16 or FP32 weights [N, K] in symmetric groups along K.
 
     G divides K, and K must be divisible by 8. For each nonzero group,
     store absmax/7 as an FP16 scale, bounded to [2**-24, 9352] so both the
@@ -82,11 +73,10 @@ def quantize_pack_symmetric(
     Return contiguous packed int32 [K/8, N], contiguous FP16 scales [K/G, N],
     and the Python scalar offset 8.
     """
-    if triton is None:
-        raise RuntimeError("quantize_pack_symmetric needs Triton and a CUDA GPU")
     if weight.dim() != 2 or not weight.is_cuda or weight.dtype not in (torch.float16, torch.float32):
         raise ValueError(
-            f"expected a CUDA FP16 weight [N, K], got {weight.dtype} {tuple(weight.shape)} on {weight.device}"
+            f"expected CUDA FP16 or FP32 weights [N, K], "
+            f"got {weight.dtype} {tuple(weight.shape)} on {weight.device}"
         )
     n, k = weight.shape
     if group_size < 8 or group_size & (group_size - 1) or k % group_size:
@@ -118,12 +108,6 @@ def quantize_model(model: nn.Module, *, group_size: int) -> None:
         model.set_submodule(path, replacement)
 
 
-@no_grad()
 def quantize_model_asymmetric(model: nn.Module, *, group_size: int) -> None:
-    """Prepare asymmetric RTN weights and replace the Llama projections in place.
-
-    Reuses AWQ's quantize_pack_asymmetric kernel (scale = (max - min) / 15 over a range that contains 0, zero point
-    uint8 [K/G, N]), so the stored buffers are exactly what AWQ would store with all scales 1 and no clipping."""
-    from w4a16.methods.awq.quantize import replace_projections_asymmetric  # imports Triton unconditionally
-
+    """Replace Llama projections using asymmetric RTN on their original weights."""
     replace_projections_asymmetric(model, group_size)

@@ -107,7 +107,7 @@ def quantize_pack_asymmetric_kernel(
     for i in tl.static_range(8):
         kk = g * GROUP + offs_j * 8 + i
         wi = tl.load(row_ptr + kk[None, :] * stride_wk, mask=mask_n[:, None], other=0.0).to(tl.float32)
-        qf = tl.div_rn(wi, scale[:, None] + tl.zeros_like(wi))
+        qf = tl.div_rn(wi, scale[:, None])
         q = tl.minimum(tl.maximum(tl.floor(qf + 0.5) + zero[:, None], 0.0), 15.0).to(tl.int32)
         packed = packed | (q << (4 * i))
     rows = g * (GROUP // 8) + offs_j
