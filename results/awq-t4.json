@@ -1,0 +1,281 @@
+{
+  "mode": "course",
+  "method": "awq",
+  "group_size": 128,
+  "activation_dtype": "float16",
+  "quantized_projections": 112,
+  "model_id": "unsloth/Llama-3.2-1B-Instruct",
+  "model_revision": "0430e7102ae7f4fad2b056a4d5064abd985588fc",
+  "wikitext_revision": "b08601e04326c79dfdd32d625aee71d232d685c3",
+  "gpu": "Tesla T4",
+  "cuda": "12.4",
+  "torch": "2.6.0+cu124",
+  "triton": "3.2.0",
+  "transformers": "5.22.1",
+  "gemm": [
+    {
+      "projection": "self_attn.q_proj",
+      "n": 2048,
+      "k": 2048,
+      "dense_weight_bytes": 8388608,
+      "packed_weight_bytes": 2097152,
+      "scales_bytes": 65536,
+      "zero_points_bytes": 32768,
+      "w4a16_weight_bytes": 2195456,
+      "packed_compression_vs_fp16": 4.0,
+      "w4a16_compression_vs_fp16": 3.8208955223880596,
+      "cases": [
+        {
+          "m": 128,
+          "dense_latency": {
+            "p50_us": 69.66400146484375,
+            "p90_us": 80.21119982004166
+          },
+          "w4a16_latency": {
+            "p50_us": 78.23999971151352,
+            "p90_us": 79.77599650621414
+          },
+          "speedup_vs_dense": 0.8903885700627405,
+          "w4a16_max_abs_error": 0.03125,
+          "w4a16_relative_l2_error": 0.00027045386377722025
+        },
+        {
+          "m": 512,
+          "dense_latency": {
+            "p50_us": 118.78400295972824,
+            "p90_us": 120.83200365304947
+          },
+          "w4a16_latency": {
+            "p50_us": 181.08800053596497,
+            "p90_us": 182.23999440670013
+          },
+          "speedup_vs_dense": 0.6559462946642738,
+          "w4a16_max_abs_error": 0.0,
+          "w4a16_relative_l2_error": 0.0
+        },
+        {
+          "m": 2048,
+          "dense_latency": {
+            "p50_us": 554.4959902763367,
+            "p90_us": 595.9360003471375
+          },
+          "w4a16_latency": {
+            "p50_us": 815.1040077209473,
+            "p90_us": 851.4752388000488
+          },
+          "speedup_vs_dense": 0.6802763635363815,
+          "w4a16_max_abs_error": 0.0,
+          "w4a16_relative_l2_error": 0.0
+        }
+      ]
+    },
+    {
+      "projection": "self_attn.k_proj",
+      "n": 512,
+      "k": 2048,
+      "dense_weight_bytes": 2097152,
+      "packed_weight_bytes": 524288,
+      "scales_bytes": 16384,
+      "zero_points_bytes": 8192,
+      "w4a16_weight_bytes": 548864,
+      "packed_compression_vs_fp16": 4.0,
+      "w4a16_compression_vs_fp16": 3.8208955223880596,
+      "cases": [
+        {
+          "m": 128,
+          "dense_latency": {
+            "p50_us": 30.86400032043457,
+            "p90_us": 33.76320004463196
+          },
+          "w4a16_latency": {
+            "p50_us": 52.928000688552856,
+            "p90_us": 53.36320027709007
+          },
+          "speedup_vs_dense": 0.5831318001609263,
+          "w4a16_max_abs_error": 0.03125,
+          "w4a16_relative_l2_error": 0.0003296110371593386
+        },
+        {
+          "m": 512,
+          "dense_latency": {
+            "p50_us": 65.52000343799591,
+            "p90_us": 66.93120300769806
+          },
+          "w4a16_latency": {
+            "p50_us": 76.51200145483017,
+            "p90_us": 77.82399654388428
+          },
+          "speedup_vs_dense": 0.8563362896300194,
+          "w4a16_max_abs_error": 0.0,
+          "w4a16_relative_l2_error": 0.0
+        },
+        {
+          "m": 2048,
+          "dense_latency": {
+            "p50_us": 116.28799885511398,
+            "p90_us": 116.83840304613113
+          },
+          "w4a16_latency": {
+            "p50_us": 185.56800484657288,
+            "p90_us": 188.47359716892242
+          },
+          "speedup_vs_dense": 0.6266597463892581,
+          "w4a16_max_abs_error": 0.0,
+          "w4a16_relative_l2_error": 0.0
+        }
+      ]
+    },
+    {
+      "projection": "mlp.gate_proj",
+      "n": 8192,
+      "k": 2048,
+      "dense_weight_bytes": 33554432,
+      "packed_weight_bytes": 8388608,
+      "scales_bytes": 262144,
+      "zero_points_bytes": 131072,
+      "w4a16_weight_bytes": 8781824,
+      "packed_compression_vs_fp16": 4.0,
+      "w4a16_compression_vs_fp16": 3.8208955223880596,
+      "cases": [
+        {
+          "m": 128,
+          "dense_latency": {
+            "p50_us": 192.30400025844574,
+            "p90_us": 193.6383992433548
+          },
+          "w4a16_latency": {
+            "p50_us": 180.2240014076233,
+            "p90_us": 183.95519256591797
+          },
+          "speedup_vs_dense": 1.067027691963738,
+          "w4a16_max_abs_error": 0.0,
+          "w4a16_relative_l2_error": 0.0
+        },
+        {
+          "m": 512,
+          "dense_latency": {
+            "p50_us": 600.3199815750122,
+            "p90_us": 655.3536057472229
+          },
+          "w4a16_latency": {
+            "p50_us": 774.0319967269897,
+            "p90_us": 790.499210357666
+          },
+          "speedup_vs_dense": 0.7755751494944364,
+          "w4a16_max_abs_error": 0.0,
+          "w4a16_relative_l2_error": 0.0
+        },
+        {
+          "m": 2048,
+          "dense_latency": {
+            "p50_us": 2728.879928588867,
+            "p90_us": 3020.454168319702
+          },
+          "w4a16_latency": {
+            "p50_us": 3391.4880752563477,
+            "p90_us": 3409.183979034424
+          },
+          "speedup_vs_dense": 0.8046261310774632,
+          "w4a16_max_abs_error": 0.0,
+          "w4a16_relative_l2_error": 0.0
+        }
+      ]
+    },
+    {
+      "projection": "mlp.down_proj",
+      "n": 2048,
+      "k": 8192,
+      "dense_weight_bytes": 33554432,
+      "packed_weight_bytes": 8388608,
+      "scales_bytes": 262144,
+      "zero_points_bytes": 131072,
+      "w4a16_weight_bytes": 8781824,
+      "packed_compression_vs_fp16": 4.0,
+      "w4a16_compression_vs_fp16": 3.8208955223880596,
+      "cases": [
+        {
+          "m": 128,
+          "dense_latency": {
+            "p50_us": 208.76799523830414,
+            "p90_us": 217.0879989862442
+          },
+          "w4a16_latency": {
+            "p50_us": 312.20799684524536,
+            "p90_us": 315.2031898498535
+          },
+          "speedup_vs_dense": 0.6686824083554331,
+          "w4a16_max_abs_error": 0.0078125,
+          "w4a16_relative_l2_error": 0.000410368520533666
+        },
+        {
+          "m": 512,
+          "dense_latency": {
+            "p50_us": 642.1760320663452,
+            "p90_us": 716.6271805763245
+          },
+          "w4a16_latency": {
+            "p50_us": 804.1599988937378,
+            "p90_us": 815.1040077209473
+          },
+          "speedup_vs_dense": 0.7985674902379754,
+          "w4a16_max_abs_error": 0.00390625,
+          "w4a16_relative_l2_error": 0.0003729792661033571
+        },
+        {
+          "m": 2048,
+          "dense_latency": {
+            "p50_us": 3072.1919536590576,
+            "p90_us": 3660.108804702759
+          },
+          "w4a16_latency": {
+            "p50_us": 3805.583953857422,
+            "p90_us": 3816.3936138153076
+          },
+          "speedup_vs_dense": 0.8072852920627379,
+          "w4a16_max_abs_error": 0.0078125,
+          "w4a16_relative_l2_error": 0.00026824692031368613
+        }
+      ]
+    }
+  ],
+  "model": {
+    "dense": {
+      "weight_bytes": 2471628800,
+      "generation": {
+        "ttft_ms_p50": 24.28544044494629,
+        "ttft_ms_p90": 39.303995513916014,
+        "tpot_ms_p50": 19.546848086860237,
+        "tpot_ms_p90": 23.24826871616634,
+        "e2e_ms_p50": 2509.1241455078125,
+        "e2e_ms_p90": 2976.8567382812503,
+        "prefill_tokens_per_s": 5270.6482289390715,
+        "decode_tokens_per_s": 51.1594890159617,
+        "output_tokens_per_s": 51.01393848397812
+      },
+      "wikitext2_perplexity": {
+        "sum_nll": 705747.2196044922,
+        "n_targets": 289075,
+        "ppl": 11.489094956923438
+      }
+    },
+    "w4a16": {
+      "weight_bytes": 1034817536,
+      "generation": {
+        "ttft_ms_p50": 38.525264739990234,
+        "ttft_ms_p90": 50.359883117675786,
+        "tpot_ms_p50": 24.662741833784448,
+        "tpot_ms_p90": 26.431416092519683,
+        "e2e_ms_p50": 3170.0244140625,
+        "e2e_ms_p90": 3399.8169677734377,
+        "prefill_tokens_per_s": 3322.5309159557373,
+        "decode_tokens_per_s": 40.60810897971358,
+        "output_tokens_per_s": 40.43760404327247
+      },
+      "wikitext2_perplexity": {
+        "sum_nll": 741183.4598388672,
+        "n_targets": 289075,
+        "ppl": 12.987446750807017
+      }
+    }
+  }
+}
