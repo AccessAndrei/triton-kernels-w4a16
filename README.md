@@ -138,3 +138,49 @@ python -m benchmarks --mode course --method awq > results/awq-t4.json
 
 python -m benchmarks.summary results/gemm-t4.json results/rtn-t4.json results/rtn-asym-t4.json results/awq-t4.json
 ```
+
+## 7. Source tree
+
+```text
+triton-kernels-w4a16/
+├── w4a16/                     # Weight quantization and inference
+│   ├── kernels/               # Triton kernels and launchers
+│   │   ├── __init__.py        # Weight shape and group size checks
+│   │   ├── gemm.py            # Fused W4A16 GEMM, single-token GEMV and autotuning
+│   │   └── quantize_pack.py   # Pack eight INT4 codes into each INT32 word
+│   ├── methods/               # Quantization methods
+│   │   ├── __init__.py        # Select the quantizer and prepare the model
+│   │   ├── rtn/quantize.py    # Symmetric and asymmetric round-to-nearest (RTN)
+│   │   └── awq/quantize.py    # AWQ calibration, channel scaling and clipping
+│   ├── linear.py              # W4Linear, the PyTorch layer for packed weights
+│   ├── llama.py               # Select the seven projections in each Llama block
+│   └── reference.py           # PyTorch reference for packing and dequantization
+├── benchmarks/                # Performance and accuracy measurements
+│   ├── __init__.py            # Shared CLI argument validation
+│   ├── __main__.py            # Entry point for synthetic and full-model benchmarks
+│   ├── gemm.py                # Time projections and compare outputs with F.linear
+│   ├── model.py               # Llama generation speed and WikiText-2 perplexity
+│   ├── timing.py              # GPU and host latency measurements
+│   ├── environment.py         # Record software versions and GPU telemetry
+│   ├── profile.py             # Profile a projection or token-by-token decoding
+│   ├── summary.py             # Aggregate JSON reports into Markdown tables
+│   └── README.md
+├── tests/                     # Correctness and integration tests
+│   ├── __init__.py            # Shared quantization group size for tests
+│   ├── __main__.py            # Run the full test suite on CUDA
+│   ├── test_kernels.py        # INT4 layout, GEMM, GEMV and W4Linear
+│   ├── test_rtn.py            # RTN rounding and Llama layer replacement
+│   ├── test_awq.py            # AWQ calibration, scaling and weight packing
+│   └── test_benchmarks.py     # CLI arguments, metrics and report generation
+├── docs/                      # Setup and profiling guides
+│   ├── colab.md               # Run the project on a Tesla T4 in Google Colab
+│   └── profiling.md           # PyTorch Profiler, Nsight Compute and Nsight Systems
+├── results/                   # Benchmark reports from Tesla T4 runs
+│   ├── gemm-t4.json
+│   ├── rtn-t4.json
+│   ├── awq-t4.json
+│   └── README.md
+├── pyproject.toml             # Python package metadata and build settings
+├── requirements.txt           # Pinned dependencies for the T4 environment
+└── README.md
+```

@@ -10,7 +10,7 @@ from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, patch, sentinel
 
 import torch
 from torch import Tensor, nn
@@ -20,10 +20,11 @@ from transformers import LlamaConfig, LlamaForCausalLM
 from benchmarks import __main__ as benchmark_cli
 from benchmarks import environment, summary
 from benchmarks.gemm import GemmTiming, kernel_error, time_interleaved
-from benchmarks.model import benchmark_generation, evaluate_perplexity
+from benchmarks.model import benchmark_generation, calibration_ids, evaluate_perplexity
 from benchmarks.timing import CudaLatency
-from tests.test_kernels import GROUP_SIZE, pack_reference
+from tests import GROUP_SIZE
 from w4a16.linear import W4Linear
+from w4a16.reference import pack_reference
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -46,11 +47,23 @@ class _FakeGpuStateLog:
 
 
 def _tiny_llama() -> LlamaForCausalLM:
-    torch.manual_seed(0)
     return LlamaForCausalLM(LlamaConfig(
         vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
         num_attention_heads=4, num_key_value_heads=2,
     )).eval()
+
+
+def _tied_model(device: str, *, bias: Tensor | None = None) -> nn.Module:
+    model = nn.Module()
+    model.embed = nn.Embedding(16, 8, device=device, dtype=torch.float16)
+    model.head = nn.Linear(8, 16, bias=False, device=device, dtype=torch.float16)
+    model.head.weight = model.embed.weight
+    packed = torch.zeros((1, 16), dtype=torch.int32, device=device)
+    scales = torch.ones((1, 16), dtype=torch.float16, device=device)
+    zeros = torch.zeros((1, 16), dtype=torch.uint8, device=device)
+    model.projection = W4Linear(packed, scales, zeros, group_size=8, bias=bias)
+    model.register_buffer("scratch", torch.empty(64, device=device), persistent=False)
+    return model
 
 
 class BenchmarkCLITests(unittest.TestCase):
@@ -132,11 +145,11 @@ class BenchmarkCLITests(unittest.TestCase):
             ([], "--method is required"),
             (["--mode", "course"], "--method is required"),
             (["--mode", "gemm", "--method", "rtn"], "--method is only valid in course mode"),
-            (["--method", "gptq"], "invalid --method 'gptq', choose from dense, rtn, rtn_asym, awq"),
+            (["--method", "unknown"], "argument --method: invalid choice"),
             (["--method", "rtn", "--zero-point", "scalar"], "--zero-point is only valid in gemm mode"),
             (["--mode", "gemm", "--zero-point", "mixed"], "invalid choice: 'mixed'"),
             (["--mode", "gemm", "--repeats", "0"], "argument --repeats: expected an integer >= 1"),
-            (["--mode", "gemm", "--repeats", "1.5"], "argument --repeats: expected an integer >= 1"),
+            (["--mode", "gemm", "--repeats", "1.5"], "argument --repeats: invalid"),
             (["--mode", "gemm", "--rows", "1,0"], "argument --rows: expected comma-separated positive"),
             (["--mode", "gemm", "--rows", "1,,2"], "argument --rows"),
             (["--mode", "gemm", "--rows", "a"], "argument --rows"),
@@ -378,6 +391,29 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(state["label"], "start")
         self.assertIn("FileNotFoundError", state["error"])
 
+    def test_gpu_log_keeps_the_selected_device_if_nvidia_smi_rejects_it(self) -> None:
+        def run(command: list[str], **_: object) -> subprocess.CompletedProcess:
+            if "--id=GPU-1" in command:
+                raise subprocess.CalledProcessError(6, command, stderr="Unknown GPU")
+            return _completed(self.STATE)
+
+        with (
+            patch.object(environment, "gpu_query_id", return_value="GPU-1"),
+            patch.object(environment.subprocess, "run", side_effect=run),
+        ):
+            log = environment.GpuStateLog()
+            log("start")
+
+        self.assertEqual(log.gpu_id, "GPU-1")
+        self.assertNotIn("clocks.sm", log.records[0])
+        self.assertIn("Unknown GPU", log.records[0]["error"])
+
+    def test_gpu_state_rejects_ambiguous_device(self) -> None:
+        with patch.object(environment.subprocess, "run", return_value=_completed(self.STATE * 2)):
+            state = environment.gpu_state("after")
+        self.assertIn("error", state)
+        self.assertNotIn("clocks.sm", state)
+
     def test_gpu_state_falls_back_to_throttle_reasons_and_parses_values(self) -> None:
         commands = []
 
@@ -412,12 +448,12 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(state["clocks_event_reasons.active"], 7)
         self.assertEqual(list(state["errors"]), ["power.draw"])
 
-    def test_collect_environment_never_raises_and_hides_home(self) -> None:
+    def test_collect_environment_limits_metadata_and_hides_home(self) -> None:
         home = os.path.expanduser("~")
         with (
             patch.object(environment.subprocess, "run", side_effect=FileNotFoundError("git")),
             patch.object(torch.cuda, "get_device_properties", side_effect=RuntimeError("no GPU")),
-            patch.dict(os.environ, {"TRITON_CACHE_DIR": f"{home}/.triton/cache", "UNRELATED": "x"}),
+            patch.dict(os.environ, {"TRITON_CACHE_DIR": f"{home}/.triton/cache", "TRITON_API_KEY": "test"}),
         ):
             env = environment.collect_environment()
             log = environment.GpuStateLog()
@@ -427,7 +463,7 @@ class EnvironmentTests(unittest.TestCase):
         self.assertIsNone(env["gpu"]["name"])
         self.assertIsNone(env["gpu"]["driver"])
         self.assertEqual(env["env"]["TRITON_CACHE_DIR"], "~/.triton/cache")
-        self.assertNotIn("UNRELATED", env["env"])
+        self.assertNotIn("TRITON_API_KEY", env["env"])
         self.assertNotIn(home, json.dumps(env))
         self.assertIsNone(log.gpu_id)
         self.assertEqual(log.records[0]["label"], "start")
@@ -438,7 +474,16 @@ def _timing(p50: float, host: float) -> GemmTiming:
 
 
 class ReportHelperTests(unittest.TestCase):
-    def test_gemm_case_keeps_legacy_medians_and_adds_repeats(self) -> None:
+    def test_calibration_samples_both_train_windows_with_the_course_seed(self) -> None:
+        # 513 tokens give exactly two possible 512-token windows, starting at 0 and 1.
+        with patch("benchmarks.model.wikitext_ids", return_value=torch.arange(513)[None]) as load:
+            samples = calibration_ids(sentinel.tokenizer)
+
+        load.assert_called_once_with(sentinel.tokenizer, "train")
+        starts = torch.randint(2, (128, 1), generator=torch.Generator().manual_seed(0))
+        torch.testing.assert_close(samples, starts + torch.arange(512))
+
+    def test_gemm_case_reports_medians_and_individual_repeats(self) -> None:
         timings = {
             "dense": [_timing(30.0, 40.0), _timing(20.0, 35.0), _timing(25.0, 38.0)],
             "w4a16": [_timing(10.0, 50.0), _timing(12.0, 60.0), _timing(11.0, 55.0)],
@@ -499,17 +544,9 @@ class ReportHelperTests(unittest.TestCase):
         self.assertNotIn("peak_allocated_bytes", combined["stats"])
 
     def test_weight_breakdown_by_role_counts_tied_storage_once(self) -> None:
-        model = nn.Module()
-        model.embed = nn.Embedding(16, 8, dtype=torch.float16)
-        model.head = nn.Linear(8, 16, bias=False, dtype=torch.float16)
-        model.head.weight = model.embed.weight
-        packed = torch.zeros((1, 16), dtype=torch.int32)
-        scales = torch.ones((1, 16), dtype=torch.float16)
-        zeros = torch.zeros((1, 16), dtype=torch.uint8)
-        bias = torch.zeros(16, dtype=torch.float16)
-        model.projection = W4Linear(packed, scales, zeros, group_size=8, bias=bias)
-        model.scalar = W4Linear(packed.clone(), scales.clone(), 8, group_size=8)
-        model.register_buffer("scratch", torch.empty(64), persistent=False)
+        model = _tied_model("cpu", bias=torch.zeros(16, dtype=torch.float16))
+        layer = model.projection
+        model.scalar = W4Linear(layer.packed.clone(), layer.scales.clone(), 8, group_size=8)
 
         breakdown = benchmark_cli._weight_breakdown(model)
 
@@ -517,7 +554,6 @@ class ReportHelperTests(unittest.TestCase):
             "packed_bytes": 128, "scales_bytes": 64, "zero_points_bytes": 16, "bias_bytes": 32,
             "other_bytes": 256, "total_bytes": 496,
         })
-        self.assertEqual(benchmark_cli._weight_bytes(model), 496)
 
     def test_quantization_error_uses_the_fp16_equivalent_weight(self) -> None:
         rng = torch.Generator().manual_seed(0)
@@ -540,6 +576,7 @@ class ReportHelperTests(unittest.TestCase):
         self.assertAlmostEqual(off["output_max_abs"], expected_max, delta=2e-2)
 
     def test_layer0_inputs_capture_projection_inputs(self) -> None:
+        torch.manual_seed(0)
         model = _tiny_llama()
         ids = torch.arange(6)[None]
         inputs = benchmark_cli._layer0_inputs(model, ids)
@@ -604,17 +641,8 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertGreater(sample.host_us, 0)
 
     def test_weight_bytes_counts_tied_parameters_and_packed_metadata(self) -> None:
-        model = nn.Module()
-        model.embed = nn.Embedding(16, 8, device="cuda", dtype=torch.float16)
-        model.head = nn.Linear(8, 16, bias=False, device="cuda", dtype=torch.float16)
-        model.head.weight = model.embed.weight
-        packed = torch.zeros((1, 16), dtype=torch.int32, device="cuda")
-        scales = torch.ones((1, 16), dtype=torch.float16, device="cuda")
-        zeros = torch.zeros((1, 16), dtype=torch.uint8, device="cuda")
-        model.projection = W4Linear(packed, scales, zeros, group_size=8)
-        model.register_buffer("scratch", torch.empty(64, device="cuda"), persistent=False)
-
-        self.assertEqual(benchmark_cli._weight_bytes(model), 16 * (8 * 2 + 4 + 2 + 1))
+        breakdown = benchmark_cli._weight_breakdown(_tied_model("cuda"))
+        self.assertEqual(breakdown["total_bytes"], 16 * (8 * 2 + 4 + 2 + 1))
 
     def test_projection_reports_packed_compression_separately_from_metadata(self) -> None:
         weight = torch.empty((32, GROUP_SIZE), device="cuda", dtype=torch.float16)
@@ -655,10 +683,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertAlmostEqual(result.ppl, math.exp(expected_nll / 2560), places=5)
 
     def test_generation_resets_cache_and_decodes_one_token_at_a_time(self) -> None:
-        model = LlamaForCausalLM(LlamaConfig(
-            vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
-            num_attention_heads=4, num_key_value_heads=2,
-        )).cuda().half().eval()
+        model = _tiny_llama().cuda().half()
         steps = []
 
         def watch_forward(

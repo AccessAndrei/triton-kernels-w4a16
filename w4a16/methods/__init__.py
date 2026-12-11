@@ -6,13 +6,8 @@ the shared layout defined in w4a16.kernels.quantize_pack.
 
 from torch import Tensor, nn
 
-from .awq import quantize as _awq_quantize
-from .rtn import quantize as _rtn_quantize
-
-
-_CALIBRATED_METHODS = {"awq": _awq_quantize}
-METHODS = ("rtn", "rtn_asym", *_CALIBRATED_METHODS)
 METHOD_LABELS = {"rtn": "Symmetric RTN", "rtn_asym": "Asymmetric RTN", "awq": "AWQ"}
+METHODS = tuple(METHOD_LABELS)
 
 
 def quantize_model(
@@ -34,18 +29,22 @@ def quantize_model(
     """
     details: dict = {}
     if method == "rtn":
-        _rtn_quantize.quantize_model(model, group_size=group_size)
+        from .rtn.quantize import quantize_model as quantize_rtn
+
+        quantize_rtn(model, group_size=group_size)
     elif method == "rtn_asym":
-        _rtn_quantize.quantize_model_asymmetric(model, group_size=group_size)
-    else:
-        prepare = _CALIBRATED_METHODS.get(method)
-        if prepare is None:
-            raise ValueError(f"unknown quantization method: {method!r}")
+        from .rtn.quantize import quantize_model_asymmetric
+
+        quantize_model_asymmetric(model, group_size=group_size)
+    elif method == "awq":
         if calibration_ids is None:
             raise ValueError(f"{method} requires calibration_ids")
-        details = prepare.quantize_model(
-            model, group_size=group_size, calibration_ids=calibration_ids
-        ) or {}
+        from .awq.quantize import quantize_model as quantize_awq
+
+        details = quantize_awq(model, group_size=group_size, calibration_ids=calibration_ids)
+    else:
+        raise ValueError(f"unknown quantization method: {method!r}")
+
     if info is not None:
         info.update(method=method, group_size=group_size, **details)
     return model

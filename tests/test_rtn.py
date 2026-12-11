@@ -4,13 +4,22 @@ import torch
 from torch.nn import functional as F
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from tests.test_kernels import GROUP_SIZE, pack_reference
+from tests import GROUP_SIZE
 from w4a16.linear import W4Linear
 from w4a16.llama import llama_projection_paths
 from w4a16.methods import METHODS, quantize_model
 from w4a16.methods.awq.quantize import quantize_pack_asymmetric
 from w4a16.methods.rtn.quantize import quantize_pack_symmetric
-from w4a16.reference import dequantize_weight
+from w4a16.reference import dequantize_weight, pack_reference
+
+
+def _tiny_llama() -> LlamaForCausalLM:
+    config = LlamaConfig(
+        vocab_size=32, hidden_size=128, intermediate_size=256,
+        num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+        tie_word_embeddings=True,
+    )
+    return LlamaForCausalLM(config).cuda().half().eval()
 
 
 class RTNTests(unittest.TestCase):
@@ -37,12 +46,7 @@ class RTNTests(unittest.TestCase):
         )
 
     def test_quantized_llama_runs_through_all_seven_projections(self) -> None:
-        config = LlamaConfig(
-            vocab_size=32, hidden_size=128, intermediate_size=256,
-            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
-            tie_word_embeddings=True,
-        )
-        model = LlamaForCausalLM(config).cuda().half().eval()
+        model = _tiny_llama()
         model.tie_weights()
         embedding = model.model.embed_tokens.weight
         paths = llama_projection_paths(model)
@@ -63,17 +67,12 @@ class RTNTests(unittest.TestCase):
             torch.testing.assert_close(layer(x), F.linear(x, weight), rtol=0.01, atol=0.02)
             ids = torch.arange(5, device="cuda")[None]
             logits = model(input_ids=ids, use_cache=False).logits
-        self.assertEqual(logits.shape, (1, 5, config.vocab_size))
+        self.assertEqual(logits.shape, (1, 5, model.config.vocab_size))
         self.assertTrue(torch.isfinite(logits).all())
 
     def test_asymmetric_rtn_stores_the_awq_kernel_buffers_of_the_original_weights(self) -> None:
-        config = LlamaConfig(
-            vocab_size=32, hidden_size=128, intermediate_size=256,
-            num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
-            tie_word_embeddings=True,
-        )
         torch.manual_seed(0)
-        model = LlamaForCausalLM(config).cuda().half().eval()
+        model = _tiny_llama()
         paths = llama_projection_paths(model)
         expected = {path: quantize_pack_asymmetric(model.get_submodule(path).weight, GROUP_SIZE) for path in paths}
         info: dict = {}

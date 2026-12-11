@@ -1,31 +1,35 @@
+"""Calibrate Llama with AWQ and pack asymmetric INT4 weights for W4Linear."""
+
 import gc
 import math
 import statistics
 import sys
 import time
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
+from typing import Any, Never
 
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from w4a16.kernels import weight_shape
 from w4a16.linear import W4Linear
 from w4a16.llama import llama_projection_paths
 
 
-import triton
-import triton.language as tl
-
-
 @dataclass(frozen=True)
 class AWQConfig:
-    """AWQ hyper-parameters from the notebook's CFG (AutoAWQ defaults)."""
+    """Batch size, scale search and clipping settings for AWQ calibration."""
 
     calib_batch: int = 8  # calibration samples per forward pass
-    n_grid: int = 20  # scale search: a in {0, 1/n_grid, ..., (n_grid-1)/n_grid}
-    duo_scaling: bool = True  # AutoAWQ grid s = mean|x|^a / mean|w_hat|^(1-a)
-    plain_grid: bool = False  # also llm-awq's grid s = mean|x|^a (about 2x search time)
-    rtn_candidate: bool = False  # s = 1 (plain round-to-nearest) is also a candidate
+    n_grid: int = 20  # exponents 0, 1/n_grid, ..., (n_grid-1)/n_grid
+    duo_scaling: bool = True
+    plain_grid: bool = False
+    rtn_candidate: bool = False  # include the unscaled weights in the search
     apply_clip: bool = True
     clip_n_grid: int = 20
     clip_max_shrink: float = 0.5
@@ -34,22 +38,17 @@ class AWQConfig:
     verbose: bool = True  # one line per decoder block on stderr
 
 
-# ----------------------------- asymmetric INT4 (the format AWQ stores) -----------------------------
 @torch.no_grad()
 def pseudo_quantize_tensor(w: Tensor, group_size: int) -> Tensor:
-    """Quantize -> dequantize with exactly the packed-weight math (used inside the AWQ search). Groups = last-dim chunks.
+    """Simulate INT4 quantization during the scale and clipping searches.
 
-    The quantization range always contains 0: hi = max(max(w), 0), lo = min(min(w), 0).
-    s = max(hi - lo, 1e-5) * fp32(1 / 15) stored in FP16, z = clamp(floor(-lo / s + 0.5), 0, 15),
-    q = clamp(floor(w / s + 0.5) + z, 0, 15), w_hat = fp16((q - z) * s).
-    Without the 0 an all-positive group got z = 0 with codes far above 15 (saturated at 15 * s = max - min), an
-    all-negative group z > 15 (saturated at 0) and a constant group collapsed to ~1e-5. Groups with both signs are
-    unchanged.
+    Include zero in each group's range to handle one-sided and constant weights.
+    Round scales to FP16 before computing codes, then restore the input dtype.
     """
     shape, dtype = w.shape, w.dtype
     wg = w.float().reshape(-1, group_size)
     w_max, w_min = wg.amax(1, keepdim=True).clamp(min=0), wg.amin(1, keepdim=True).clamp(max=0)
-    sf = ((w_max - w_min).clamp(min=1e-5) * (1.0 / 15.0)).to(torch.float16).float()  # = CUDA's x / 15.0, on any device
+    sf = ((w_max - w_min).clamp(min=1e-5) * (1.0 / 15.0)).to(torch.float16).float()
     zero = torch.clamp(torch.floor(-w_min / sf + 0.5), 0, 15)
     q = torch.clamp(torch.floor(wg / sf + 0.5) + zero, 0, 15)
     return ((q - zero) * sf).reshape(shape).to(dtype)
@@ -57,10 +56,10 @@ def pseudo_quantize_tensor(w: Tensor, group_size: int) -> Tensor:
 
 @torch.no_grad()
 def quantize_asymmetric(weight: Tensor, group_size: int) -> tuple[Tensor, Tensor, Tensor]:
-    """W [N, K] -> codes uint8 [N, K] in 0..15, scales FP16 [K/G, N], zero points uint8 [K/G, N].
+    """Compute the PyTorch reference for asymmetric INT4 quantization.
 
-    The same math as pseudo_quantize_tensor (the notebook's ref_quantize_w4), so the packed layer reproduces the
-    weights the search evaluated. Together with pack_codes it is the PyTorch reference of quantize_pack_asymmetric.
+    Return unpacked uint8 codes [N, K], FP16 scales [K/G, N] and uint8 zero
+    points [K/G, N]. Each group covers G consecutive input channels.
     """
     n, k = weight.shape
     wg = weight.float().reshape(n, k // group_size, group_size)
@@ -82,26 +81,27 @@ def quantize_pack_asymmetric_kernel(
     N, stride_wn, stride_wk,
     GROUP: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
+    """Quantize one group of K channels for up to BLOCK_N output rows."""
     pid_n = tl.program_id(0)
     g = tl.program_id(1)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = offs_n < N
     row_ptr = w_ptr + offs_n[:, None] * stride_wn
 
-    # --- group statistics -> scale / zero point ---
+    # Include zero in the range and use the scale rounded to its storage dtype.
     offs_k = g * GROUP + tl.arange(0, GROUP)
     w = tl.load(row_ptr + offs_k[None, :] * stride_wk, mask=mask_n[:, None], other=0.0).to(tl.float32)
-    w_max = tl.maximum(tl.max(w, axis=1), 0.0)  # the range contains 0, as in pseudo_quantize_tensor
+    w_max = tl.maximum(tl.max(w, axis=1), 0.0)
     w_min = tl.minimum(tl.min(w, axis=1), 0.0)
     rng = tl.maximum(w_max - w_min, 1e-5)
     scale = rng * (1.0 / 15.0)
-    scale = scale.to(tl.float16).to(tl.float32)  # exactly the value that is stored
+    scale = scale.to(tl.float16).to(tl.float32)
     zf = tl.div_rn(-w_min, scale)
     zero = tl.minimum(tl.maximum(tl.floor(zf + 0.5), 0.0), 15.0)
     tl.store(s_ptr + g * N + offs_n, scale.to(tl.float16), mask=mask_n)
     tl.store(z_ptr + g * N + offs_n, zero.to(tl.uint8), mask=mask_n)
 
-    # --- quantize + pack: word j of the group holds k = 8j..8j+7, nibble i at bits 4i..4i+3 ---
+    # Store eight consecutive K codes per int32, lowest four bits first.
     offs_j = tl.arange(0, GROUP // 8)
     packed = tl.zeros((BLOCK_N, GROUP // 8), dtype=tl.int32)
     for i in tl.static_range(8):
@@ -115,20 +115,13 @@ def quantize_pack_asymmetric_kernel(
 
 
 def quantize_pack_asymmetric(weight: Tensor, group_size: int) -> tuple[Tensor, Tensor, Tensor]:
-    if weight.dim() != 2 or not weight.is_cuda or weight.dtype not in (torch.float16, torch.float32):
-        raise ValueError(
-            f"expected a CUDA FP16/FP32 weight [N, K], got {weight.dtype} {tuple(weight.shape)} on {weight.device}"
-        )
-    n, k = weight.shape
-    if group_size < 8 or group_size & (group_size - 1) or k % group_size:
-        raise ValueError(f"group_size={group_size} must be a power of two >= 8 that divides K={k}")
-    if n and k and (n - 1) * weight.stride(0) + (k - 1) * weight.stride(1) >= 2**31:
-        raise ValueError(f"weight {tuple(weight.shape)} with strides {weight.stride()} needs 64-bit offsets")
+    """Pack CUDA weights [N, K] into int32 [K/8, N] with FP16 scales and uint8 zero points."""
+    n, k = weight_shape(weight, group_size)
     packed = torch.empty((k // 8, n), dtype=torch.int32, device=weight.device)
     scales = torch.empty((k // group_size, n), dtype=torch.float16, device=weight.device)
     zeros = torch.empty((k // group_size, n), dtype=torch.uint8, device=weight.device)
     if n and k:
-        block_n = max(8, min(32, 4096 // group_size))  # tile BLOCK_N x G of at most 4096 values (G=128: 32 rows)
+        block_n = max(8, min(32, 4096 // group_size))
         grid = (triton.cdiv(n, block_n), k // group_size)
         with torch.cuda.device(weight.device):
             quantize_pack_asymmetric_kernel[grid](
@@ -138,126 +131,114 @@ def quantize_pack_asymmetric(weight: Tensor, group_size: int) -> tuple[Tensor, T
     return packed, scales, zeros
 
 
-# ----------------------------- calibration -----------------------------
-def _log(msg: str) -> None:
-    print(msg, file=sys.stderr, flush=True)
-
-
 def _free_memory() -> None:
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    torch.cuda.empty_cache()
 
 
 class _StopForward(Exception):
-    pass
-
-
-class _LayerInputCatcher(nn.Module):
-    """Replaces decoder layer 0: stores its input hidden states + kwargs, then aborts the forward pass."""
-
-    def __init__(self, layer: nn.Module) -> None:
-        super().__init__()
-        self.layer = layer
-        self.hidden = []
-        self.kwargs = None
-
-    def forward(self, *args, **kwargs):
-        hs = args[0] if args else kwargs.pop("hidden_states")
-        self.hidden.append(hs.detach())
-        if self.kwargs is None:
-            self.kwargs = dict(kwargs)
-        raise _StopForward
-
-    def __getattr__(self, name):  # e.g. `attention_type` that some transformers versions read from layers
-        try:
-            return super().__getattr__(name)
-        except AttributeError:
-            layer = self.__dict__.get("_modules", {}).get("layer")
-            if layer is None:
-                raise
-            return getattr(layer, name)
-
-
-def _sanitize_layer_kwargs(kw):
-    kw = dict(kw or {})
-    for k in ("past_key_value", "past_key_values"):
-        if k in kw:
-            kw[k] = None
-    if "use_cache" in kw:
-        kw["use_cache"] = False
-    if "output_attentions" in kw:
-        kw["output_attentions"] = False
-    return kw
-
-
-def _first(out):
-    return out[0] if isinstance(out, (tuple, list)) else out
+    """Stop calibration before the first decoder block runs."""
 
 
 @torch.no_grad()
-def awq_capture_layer0_inputs(model: nn.Module, calibration_ids: Tensor, batch_size: int):
+def awq_capture_layer0_inputs(
+    model: nn.Module, calibration_ids: Tensor, batch_size: int
+) -> tuple[list[Tensor], dict[str, Any]]:
+    """Capture hidden states and reuse the first batch's position and mask arguments."""
     device = model.model.embed_tokens.weight.device
-    layers = model.model.layers
-    catcher = _LayerInputCatcher(layers[0])
-    layers[0] = catcher
-    try:
+    hidden: list[Tensor] = []
+    layer_kw: dict[str, Any] = {}
+
+    def capture(_layer: nn.Module, args: tuple[Tensor, ...], kwargs: dict[str, Any]) -> Never:
+        states = args[0] if args else kwargs["hidden_states"]
+        if not hidden:
+            layer_kw.update(kwargs)
+            layer_kw.pop("hidden_states", None)
+        hidden.append(states.detach())
+        raise _StopForward
+
+    with model.model.layers[0].register_forward_pre_hook(capture, with_kwargs=True):
         for i in range(0, calibration_ids.shape[0], batch_size):
             try:
                 model(input_ids=calibration_ids[i:i + batch_size].to(device), use_cache=False)
             except _StopForward:
                 pass
-    finally:
-        layers[0] = catcher.layer
-    if catcher.kwargs is None:
+    if not hidden:
         raise RuntimeError("decoder layer 0 was not called")
-    return catcher.hidden, _sanitize_layer_kwargs(catcher.kwargs)
+
+    for key in ("past_key_value", "past_key_values"):
+        if key in layer_kw:
+            layer_kw[key] = None
+    for key in ("use_cache", "output_attentions"):
+        if key in layer_kw:
+            layer_kw[key] = False
+    return hidden, layer_kw
 
 
-_FEAT_SOURCES = {"qkv": "self_attn.q_proj", "o": "self_attn.o_proj", "gate_up": "mlp.gate_proj", "down": "mlp.down_proj"}
+def _first(out: Tensor | tuple | list) -> Tensor:
+    return out[0] if isinstance(out, (tuple, list)) else out
+
+
+_FEAT_SOURCES = {
+    "qkv": "self_attn.q_proj",
+    "o": "self_attn.o_proj",
+    "gate_up": "mlp.gate_proj",
+    "down": "mlp.down_proj",
+}
 
 
 @torch.no_grad()
-def awq_run_layer_collect(layer: nn.Module, inps, layer_kw):
-    """Runs the (original fp16) layer on all calibration chunks; returns inputs of its linear layers + layer outputs."""
+def awq_run_layer_collect(
+    layer: nn.Module, inps: list[Tensor], layer_kw: dict[str, Any]
+) -> tuple[dict[str, Tensor], list[Tensor]]:
+    """Collect projection inputs and decoder outputs before modifying the layer."""
     feats = {k: [] for k in _FEAT_SOURCES}
-    hooks = []
-    for key, path in _FEAT_SOURCES.items():
-        def _hook(mod, args, kwargs, _key=key):
-            feats[_key].append((args[0] if args else kwargs["input"]).detach())
+    with ExitStack() as hooks:
+        for key, path in _FEAT_SOURCES.items():
+            def capture(
+                _module: nn.Module, args: tuple[Tensor, ...], kwargs: dict[str, Tensor], name: str = key
+            ) -> None:
+                feats[name].append((args[0] if args else kwargs["input"]).detach())
 
-        hooks.append(layer.get_submodule(path).register_forward_pre_hook(_hook, with_kwargs=True))
-    try:
+            hooks.enter_context(layer.get_submodule(path).register_forward_pre_hook(capture, with_kwargs=True))
         outs = [_first(layer(x, **layer_kw)) for x in inps]
-    finally:
-        for h in hooks:
-            h.remove()
     return {k: torch.cat(v, 0) for k, v in feats.items()}, outs
 
 
 @torch.no_grad()
-def awq_search_scale(fn, linears, x, group_size, n_grid, batch, duo_scaling=True, plain_grid=False, rtn_candidate=False):
-    """Grid search of per-input-channel scales s shared by `linears` (whose input is x[n, L, K]).
-    fn(x_chunk) = output of the module whose output we preserve.
-    Candidates: AutoAWQ's duo grid s = mean|x|^a / mean|w_hat|^(1-a) (if duo_scaling), llm-awq's grid s = mean|x|^a
-    (if plain_grid or not duo_scaling) and s = 1 (if rtn_candidate). The RTN error is always measured (diagnostic).
-    Returns (best_s, best_kind, best_alpha, best_mse, rtn_mse)."""
+def awq_search_scale(
+    fn: Callable[[Tensor], Tensor],
+    linears: Sequence[nn.Linear],
+    x: Tensor,
+    group_size: int,
+    n_grid: int,
+    batch: int,
+    duo_scaling: bool = True,
+    plain_grid: bool = False,
+    rtn_candidate: bool = False,
+) -> tuple[Tensor, str, float, float, float]:
+    """Minimize output MSE over channel scales shared by the input projections.
+
+    The duo grid uses both mean absolute activations and normalized weights.
+    The plain grid uses activations alone. Return the best scale, grid name,
+    exponent and MSE, plus the MSE of unscaled RTN for comparison.
+    """
     K = x.shape[-1]
-    chunks = [x[i:i + batch] for i in range(0, x.shape[0], batch)]
+    chunks = x.split(batch)
     x_mean = torch.zeros(K, device=x.device, dtype=torch.float32)
     for c in chunks:
         x_mean += c.abs().float().reshape(-1, K).sum(0)
     x_mean /= x[..., 0].numel()
-    W = torch.cat([l.weight.data for l in linears], 0)
+    W = torch.cat([linear.weight for linear in linears], 0)
     wa = W.abs().float().reshape(-1, group_size)
     w_mean = (wa / (wa.amax(1, keepdim=True) + 1e-6)).reshape(W.shape).mean(0)
     del W, wa
 
-    orig = [l.weight.data.clone() for l in linears]
+    orig = [linear.weight.clone() for linear in linears]
     ref = [fn(c) for c in chunks]
     n_el = sum(r.numel() for r in ref)
 
-    def block_mse():
+    def block_mse() -> float:
         err = torch.zeros((), device=x.device, dtype=torch.float64)
         for c, rf in zip(chunks, ref):
             err += (fn(c).float() - rf.float()).pow(2).sum().double()
@@ -265,8 +246,8 @@ def awq_search_scale(fn, linears, x, group_size, n_grid, batch, duo_scaling=True
 
     grids = (["duo"] if duo_scaling else []) + (["plain"] if (plain_grid or not duo_scaling) else [])
     try:
-        for l, w0 in zip(linears, orig):  # s = 1: plain RTN (diagnostic; a candidate only if rtn_candidate)
-            l.weight.data = pseudo_quantize_tensor(w0, group_size)
+        for linear, w0 in zip(linears, orig):
+            linear.weight.data = pseudo_quantize_tensor(w0, group_size)
         rtn_err = block_mse()
         best_err, best_kind, best_ratio, best_s = float("inf"), "rtn", 0.0, torch.ones(K, device=x.device)
         if rtn_candidate and math.isfinite(rtn_err):
@@ -285,21 +266,21 @@ def awq_search_scale(fn, linears, x, group_size, n_grid, batch, duo_scaling=True
                 s = s / (s.max() * s.min()).sqrt()
                 s[~torch.isfinite(s)] = 1.0
                 sv = s.view(1, -1)
-                for l, w0 in zip(linears, orig):
-                    ws = (w0.float() * sv).to(w0.dtype)  # what will really be stored
-                    l.weight.data = (pseudo_quantize_tensor(ws, group_size).float() / sv).to(w0.dtype)
+                for linear, w0 in zip(linears, orig):
+                    ws = (w0.float() * sv).to(w0.dtype)
+                    linear.weight.data = (pseudo_quantize_tensor(ws, group_size).float() / sv).to(w0.dtype)
                 err = block_mse()
                 if err < best_err:
                     best_err, best_kind, best_ratio, best_s = err, kind, ratio, s.clone()
     finally:
-        for l, w0 in zip(linears, orig):
-            l.weight.data = w0
+        for linear, w0 in zip(linears, orig):
+            linear.weight.data = w0
     return best_s, best_kind, best_ratio, best_err, rtn_err
 
 
 @torch.no_grad()
-def awq_apply_scale(prev, linears, s):
-    """prev(x)/s feeds linears whose columns are multiplied by s -> identical fp function."""
+def awq_apply_scale(prev: nn.Module, linears: Sequence[nn.Linear], s: Tensor) -> None:
+    """Divide the preceding layer's output by s and multiply the next input columns by s."""
     s = s.float()
     if isinstance(prev, nn.Linear):
         n = s.numel()
@@ -310,13 +291,15 @@ def awq_apply_scale(prev, linears, s):
         prev.weight.data = (prev.weight.data.float() / s).to(prev.weight.dtype)
         if getattr(prev, "bias", None) is not None:
             prev.bias.data = (prev.bias.data.float() / s).to(prev.bias.dtype)
-    for l in linears:
-        l.weight.data = (l.weight.data.float() * s.view(1, -1)).to(l.weight.dtype)
+    for linear in linears:
+        linear.weight.data = (linear.weight.float() * s.view(1, -1)).to(linear.weight.dtype)
 
 
 @torch.no_grad()
-def awq_search_clip(w, x, group_size, n_grid=20, max_shrink=0.5, oc_batch=512):
-    """w[co, K]; x[n_tok, K] (already divided by the AWQ scale). Returns best max|w| per group: [co, K//G, 1]."""
+def awq_search_clip(
+    w: Tensor, x: Tensor, group_size: int, n_grid: int = 20, max_shrink: float = 0.5, oc_batch: int = 512
+) -> Tensor:
+    """Find clipping bounds [N, K/G, 1] that minimize output MSE on rescaled activations."""
     co, K = w.shape
     ng = K // group_size
     xg = x.float().reshape(-1, ng, group_size).permute(1, 0, 2).contiguous()  # [ng, n, gs]
@@ -339,7 +322,7 @@ def awq_search_clip(w, x, group_size, n_grid=20, max_shrink=0.5, oc_batch=512):
 
 
 @torch.no_grad()
-def awq_apply_clip(lin, max_val):
+def awq_apply_clip(lin: nn.Linear, max_val: Tensor) -> float:
     w = lin.weight.data
     co, K = w.shape
     wg = w.float().reshape(co, max_val.shape[1], -1)
@@ -351,20 +334,21 @@ def awq_apply_clip(lin, max_val):
 def awq_calibrate_model_(
     model: nn.Module, calibration_ids: Tensor, group_size: int, cfg: AWQConfig, scales_out: dict | None = None
 ) -> list[dict]:
-    """AWQ calibration in place (the notebook's awq_quantize_model_): searches & applies scales and clipping to the
-    fp16 decoder layers. Weights stay fp16 here; int4 packing is done afterwards by replace_projections_asymmetric().
+    """Apply AWQ scales and optional clipping before packing the decoder weights.
 
-    If scales_out is a dict, it receives the applied scales as CPU fp32 tensors: scales_out["input"][path] = s for
-    every projection whose input channels were multiplied by s, scales_out["output"][path] = s for every Linear
-    whose output channels were divided by s (the `prev` of a group). The FP16-equivalent weight of a projection is then
-    diag(output s) @ W @ diag(1 / input s), which is what the quantization error must be measured against."""
+    Record CPU FP32 scales by projection path in scales_out when requested.
+    The effective weight is diag(output_scale) @ W @ diag(1 / input_scale).
+    """
     gs, B = group_size, cfg.calib_batch
     if calibration_ids.dim() != 2 or calibration_ids.shape[0] % B:
         raise ValueError(f"calibration_ids must be [samples, tokens] with samples divisible by {B}, "
                          f"got {tuple(calibration_ids.shape)}")
     model.eval()
     inps, layer_kw = awq_capture_layer0_inputs(model, calibration_ids, B)
-    attn_kw = {k: v for k, v in layer_kw.items() if k in ("attention_mask", "position_ids", "position_embeddings", "cache_position")}
+    attn_kw = {
+        key: value for key, value in layer_kw.items()
+        if key in ("attention_mask", "position_ids", "position_embeddings", "cache_position")
+    }
     gen = torch.Generator().manual_seed(cfg.seed)
     log = []
     for li, layer in enumerate(model.model.layers):
@@ -372,42 +356,45 @@ def awq_calibrate_model_(
         feats, outs = awq_run_layer_collect(layer, inps, layer_kw)
         sa, mlp = layer.self_attn, layer.mlp
 
-        def attn_fn(c, _sa=sa):
+        def attn_fn(c: Tensor, _sa: nn.Module = sa) -> Tensor:
             return _first(_sa(hidden_states=c, **attn_kw))
 
-        groups = [dict(name="qkv", prev="input_layernorm", linears=["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
-                       feat="qkv", fn=attn_fn)]
-        if sa.v_proj.weight.shape == sa.o_proj.weight.shape:  # MHA only (Llama-3.2-1B is GQA -> skipped, as in AutoAWQ)
-            groups.append(dict(name="o", prev="self_attn.v_proj", linears=["self_attn.o_proj"], feat="o", fn=sa.o_proj))
-        groups.append(dict(name="gate_up", prev="post_attention_layernorm", linears=["mlp.gate_proj", "mlp.up_proj"],
-                           feat="gate_up", fn=mlp))
-        groups.append(dict(name="down", prev="mlp.up_proj", linears=["mlp.down_proj"], feat="down", fn=mlp.down_proj))
-        for g in groups:
-            g["prev_path"], g["linear_paths"] = g["prev"], g["linears"]
-            g["prev"] = layer.get_submodule(g["prev"])
-            g["linears"] = [layer.get_submodule(path) for path in g["linears"]]
+        qkv = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj")
+        gate_up = ("mlp.gate_proj", "mlp.up_proj")
+        groups = [("qkv", "input_layernorm", qkv, attn_fn)]
+        # In grouped-query attention, the value and output dimensions differ.
+        if sa.v_proj.weight.shape == sa.o_proj.weight.shape:
+            groups.append(("o", "self_attn.v_proj", ("self_attn.o_proj",), sa.o_proj))
+        groups.append(("gate_up", "post_attention_layernorm", gate_up, mlp))
+        groups.append(("down", "mlp.up_proj", ("mlp.down_proj",), mlp.down_proj))
 
-        rec = dict(layer=li)
+        # Search all groups on the original weights before applying any scales.
+        rec = {"layer": li}
         found = []
-        for g in groups:  # 1) search every group on the ORIGINAL weights
-            s, kind, ratio, err, rtn_err = awq_search_scale(g["fn"], g["linears"], feats[g["feat"]], gs, cfg.n_grid, B,
-                                                            cfg.duo_scaling, cfg.plain_grid, cfg.rtn_candidate)
-            found.append((g, s))
-            rec[f"best_{g['name']}"] = kind if kind == "rtn" else f"{kind} {ratio:.2f}"
-            rec[f"mse_{g['name']}"] = err
-            rec[f"rtn_over_awq_{g['name']}"] = (rtn_err / err) if err > 0 else float("nan")
         feat_scale = {}
-        for g, s in found:  # 2) apply scales
-            awq_apply_scale(g["prev"], g["linears"], s)
-            feat_scale[g["feat"]] = s
+        for name, prev_path, paths, fn in groups:
+            linears = [layer.get_submodule(path) for path in paths]
+            s, kind, ratio, err, rtn_err = awq_search_scale(
+                fn, linears, feats[name], gs, cfg.n_grid, B, cfg.duo_scaling, cfg.plain_grid, cfg.rtn_candidate
+            )
+            found.append((prev_path, paths, linears, s))
+            feat_scale[name] = s
+            rec[f"best_{name}"] = kind if kind == "rtn" else f"{kind} {ratio:.2f}"
+            rec[f"mse_{name}"] = err
+            rec[f"rtn_over_awq_{name}"] = rtn_err / err if err > 0 else float("nan")
+
+        for prev_path, paths, linears, s in found:
+            prev = layer.get_submodule(prev_path)
+            awq_apply_scale(prev, linears, s)
             if scales_out is not None:
                 prefix = f"model.layers.{li}."
                 s_cpu = s.detach().float().cpu()
-                for path in g["linear_paths"]:
+                for path in paths:
                     scales_out.setdefault("input", {})[prefix + path] = s_cpu
-                if isinstance(g["prev"], nn.Linear):
-                    scales_out.setdefault("output", {})[prefix + g["prev_path"]] = s_cpu
-        if cfg.apply_clip:  # 3) clipping (q/k skipped as in AutoAWQ)
+                if isinstance(prev, nn.Linear):
+                    scales_out.setdefault("output", {})[prefix + prev_path] = s_cpu
+
+        if cfg.apply_clip:
             shrink = []
             for path, feat in (("self_attn.v_proj", "qkv"), ("self_attn.o_proj", "o"), ("mlp.gate_proj", "gate_up"),
                                ("mlp.up_proj", "gate_up"), ("mlp.down_proj", "down")):
@@ -426,33 +413,35 @@ def awq_calibrate_model_(
         rec["time_s"] = time.time() - t0
         log.append(rec)
         if cfg.verbose:
-            _log(f"[AWQ] layer {li:2d} | best qkv={rec['best_qkv']} gate_up={rec['best_gate_up']} "
-                 f"down={rec['best_down']} | MSE RTN/AWQ: qkv x{rec['rtn_over_awq_qkv']:.2f} "
-                 f"gate_up x{rec['rtn_over_awq_gate_up']:.2f} down x{rec['rtn_over_awq_down']:.2f} | "
-                 f"clip {rec.get('clip_mean_ratio', 1.0):.3f} | {rec['time_s']:.1f}s")
+            print(
+                f"[AWQ] layer {li:2d} | best qkv={rec['best_qkv']} gate_up={rec['best_gate_up']} "
+                f"down={rec['best_down']} | MSE RTN/AWQ: qkv x{rec['rtn_over_awq_qkv']:.2f} "
+                f"gate_up x{rec['rtn_over_awq_gate_up']:.2f} down x{rec['rtn_over_awq_down']:.2f} | "
+                f"clip {rec.get('clip_mean_ratio', 1.0):.3f} | {rec['time_s']:.1f}s",
+                file=sys.stderr,
+                flush=True,
+            )
     del inps
     _free_memory()
     return log
 
 
-# ----------------------------- packing + layer replacement -----------------------------
 @torch.no_grad()
 def _check_layer(path: str, linear: nn.Linear, layer: W4Linear, group_size: int) -> None:
-    """The real int4 layer must equal the AWQ-simulated (pseudo-quantized) layer."""
+    """Check relative output error against the simulated quantized weights."""
     weight = linear.weight
     rng = torch.Generator(device=weight.device).manual_seed(0)
     x = torch.randn((5, linear.in_features), generator=rng, device=weight.device, dtype=weight.dtype)
     bias = None if linear.bias is None else linear.bias.float()
     y_ref = F.linear(x.float(), pseudo_quantize_tensor(weight, group_size).float(), bias)
-    rel = float((layer(x).float() - y_ref).norm() / y_ref.norm())
+    rel = float((layer(x).float() - y_ref).norm() / y_ref.norm().clamp_min(1e-12))
     if not rel < 5e-3:
         raise RuntimeError(f"{path}: W4Linear != pseudo-quantized reference (rel err {rel:.2e})")
 
 
 @torch.no_grad()
 def replace_projections_asymmetric(model: nn.Module, group_size: int, check: bool = True) -> None:
-    """Quantize + pack every projection with the fused asymmetric kernel and swap in W4Linear (the notebook's
-    replace_linears_with_w4). Used by AWQ after calibration and, on the original weights, by asymmetric RTN."""
+    """Replace decoder projections with W4Linear for AWQ and asymmetric RTN."""
     for path in llama_projection_paths(model):
         linear = model.get_submodule(path)
         packed, scales, zeros = quantize_pack_asymmetric(linear.weight, group_size)
@@ -464,16 +453,10 @@ def replace_projections_asymmetric(model: nn.Module, group_size: int, check: boo
     _free_memory()
 
 
-_replace_projections = replace_projections_asymmetric  # previous name
-
-
 def quantize_model(
     model: nn.Module, *, group_size: int, calibration_ids: Tensor, config: AWQConfig = AWQConfig()
 ) -> dict:
-    """Calibrate with token IDs and replace Llama projections in place.
-
-    Returns {"input_scales", "output_scales", "layers"}: the applied AWQ scales per projection path (CPU fp32, see
-    awq_calibrate_model_) and the per-layer search log (scalars only)."""
+    """Quantize Llama in place and return projection scales and per-layer search metrics."""
     scales: dict = {}
     log = awq_calibrate_model_(model, calibration_ids, group_size, config, scales_out=scales)
     replace_projections_asymmetric(model, group_size)

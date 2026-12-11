@@ -1,12 +1,61 @@
-"""Measure generation speed and perplexity of an already loaded causal LM."""
+"""Load Llama and WikiText-2, measure generation speed and perplexity."""
 
 import gc
 import math
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
+
+MODEL_ID = "unsloth/Llama-3.2-1B-Instruct"
+MODEL_REVISION = "0430e7102ae7f4fad2b056a4d5064abd985588fc"
+WIKITEXT_ID = "Salesforce/wikitext"
+WIKITEXT_CONFIG = "wikitext-2-raw-v1"
+WIKITEXT_REVISION = "b08601e04326c79dfdd32d625aee71d232d685c3"
+PROMPT_TOKENS = 128
+PERPLEXITY_WINDOW = 2048
+CALIBRATION = {
+    "dataset": WIKITEXT_ID,
+    "config": WIKITEXT_CONFIG,
+    "split": "train",
+    "samples": 128,
+    "tokens": 512,
+    "seed": 0,
+}
+
+
+def load_llama() -> tuple[nn.Module, "PreTrainedTokenizerBase"]:
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL_ID, revision=MODEL_REVISION, dtype=torch.float16, attn_implementation="sdpa"
+    ).cuda().eval()
+    model.tie_weights()
+    return model, tokenizer
+
+
+def wikitext_ids(tokenizer: "PreTrainedTokenizerBase", split: str) -> Tensor:
+    from datasets import load_dataset
+
+    data = load_dataset(WIKITEXT_ID, WIKITEXT_CONFIG, split=split, revision=WIKITEXT_REVISION)
+    return tokenizer(
+        "\n\n".join(data["text"]), add_special_tokens=False, return_tensors="pt", verbose=False
+    ).input_ids
+
+
+def calibration_ids(tokenizer: "PreTrainedTokenizerBase") -> Tensor:
+    """Sample WikiText-2 train windows with replacement using a local RNG."""
+    tokens = wikitext_ids(tokenizer, CALIBRATION["split"])[0]
+    windows = tokens.unfold(0, CALIBRATION["tokens"], 1)
+    rng = torch.Generator().manual_seed(CALIBRATION["seed"])
+    starts = torch.randint(windows.size(0), (CALIBRATION["samples"],), generator=rng)
+    return windows[starts]
 
 
 class Perplexity(NamedTuple):
@@ -90,13 +139,12 @@ def evaluate_perplexity(model: nn.Module, input_ids: Tensor) -> Perplexity:
     Supply one torch.long sequence [1, T] with T >= 2 on the model's input
     device. Set the causal LM to eval mode and use its full per-token logits.
     """
-    window_size = 2048
     stride = 512
-    overlap = window_size - stride
+    overlap = PERPLEXITY_WINDOW - stride
     n_input_tokens = input_ids.size(1)
     sum_nll = 0.0
     for start in range(0, n_input_tokens, stride):
-        end = min(start + window_size, n_input_tokens)
+        end = min(start + PERPLEXITY_WINDOW, n_input_tokens)
         window_ids = input_ids[:, start:end]
         logits = model(input_ids=window_ids, use_cache=False).logits
 

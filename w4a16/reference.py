@@ -4,6 +4,13 @@ import torch
 from torch import Tensor
 
 
+def pack_reference(codes: Tensor) -> Tensor:
+    """Pack uint8 codes [N, K] into int32 words [K/8, N] independently of Triton."""
+    shifts = 4 * torch.arange(8, device=codes.device)
+    words = (codes.unflatten(1, (-1, 8)).long() << shifts).sum(dim=-1)
+    return words.to(torch.int32).T.contiguous()
+
+
 def unpack_codes(packed: Tensor) -> Tensor:
     """Unpack int32 [K/8, N] to contiguous uint8 codes [N, K].
 

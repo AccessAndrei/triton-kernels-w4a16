@@ -1,52 +1,62 @@
-# Запуск на Colab T4
+# Запуск W4A16 в Google Colab
 
-## 1. Выбрать GPU
-
-Открой новый ноутбук Colab и выбери **Среда выполнения → Сменить среду выполнения → T4 GPU**. Запусти ячейку и проверь, что она показывает `Tesla T4` или `NVIDIA T4` и Python 3.12 или 3.13. [Версии Colab](https://research.google.com/colaboratory/runtime-version-faq.html)
+В новом ноутбуке выберите **Среда выполнения → Сменить среду выполнения → T4 GPU**. Для [зависимостей проекта](../requirements.txt) подойдёт Python 3.12 или 3.13. Каждый блок ниже выполняйте в отдельной ячейке.
 
 ```python
 !nvidia-smi --query-gpu=name --format=csv,noheader
 !python --version
 ```
 
-## 2. Получить код и установить зависимости
-
-Для запуска требуется ветка с реализованными компонентами выбранного режима. В примере указана `main`. [Точки реализации](../README.md#quantization-pipeline)
+## Установка и проверка
 
 ```python
 !git clone --branch main https://github.com/AccessAndrei/triton-kernels-w4a16.git
 %cd triton-kernels-w4a16
-!python -m venv .venv --without-pip && python -m pip --python .venv install -r requirements.txt
 ```
 
-Команды ниже вызывают Python из `.venv`. В нём установлены PyTorch с CUDA 12.4 и Triton 3.2 с поддержкой tensor cores T4. [Зависимости](../requirements.txt) · [Поддержка Turing в Triton 3.2.0](https://github.com/triton-lang/triton/blob/v3.2.0/lib/Dialect/TritonGPU/Transforms/AccelerateMatmul.cpp#L22-L36)
+Установите зависимости в `.venv` и запустите тесты. Перед тестами проверьте параметры стенда в выводе - Tesla T4, CUDA 12.4 и Triton 3.2.0.
 
-## 3. Запустить бенчмарк
+```bash
+%%bash
+set -e
+python -m venv .venv --without-pip
+python -m pip --python .venv install -r requirements.txt
+.venv/bin/python -c "import torch, triton; print(torch.cuda.get_device_name(0), torch.version.cuda, triton.__version__)"
+.venv/bin/python -m tests
+```
 
-Синтетический прогон требует реализации GEMM. В JSON сохраняются latency, ошибка и размер весов для четырёх размеров проекций Llama-3.2-1B при `M` из `--rows`, со скалярным и групповым zero point (`--zero-point`).
+## Бенчмарки
+
+Ячейки ниже сохраняют [отчёты](../results/README.md#структура-json) в `results/run/`.
+
+Для четырёх проекций на синтетических весах запустите `gemm`. Флаг `--repeats 3` задаёт три повтора для каждого размера и формата zero point.
+
+```bash
+%%bash
+set -e
+mkdir -p results/run
+.venv/bin/python -m benchmarks --mode gemm --repeats 3 > results/run/gemm.json
+```
+
+Режим `course` загружает Llama-3.2-1B-Instruct и WikiText-2. В каждом прогоне бенчмарк сравнивает один [метод квантизации](../benchmarks/README.md#режимы-запуска) с FP16. Оставьте в цикле нужные методы.
+
+```bash
+%%bash
+set -e
+mkdir -p results/run
+for method in rtn rtn_asym awq; do
+  .venv/bin/python -m benchmarks --mode course --method "$method" > "results/run/$method.json"
+done
+```
+
+## Benchmark summary
+
+`benchmarks.summary` выведет таблицы в ячейке и сохранит результаты в `results/summary.json`.
 
 ```python
-!mkdir -p results
-!.venv/bin/python -m benchmarks --mode gemm > results/gemm-t4.json
+!.venv/bin/python -m benchmarks.summary results/run/*.json --json results/summary.json
 ```
 
-Полный прогон загружает Llama-3.2-1B-Instruct и WikiText-2. В JSON записываются latency и ошибка GEMM, ошибка квантизации, throughput генерации, perplexity, размер весов и память для FP16 и W4A16. `--method dense` измеряет только FP16.
+Проверьте поле `reports` в `summary.json`. После полного прогона там четыре файла. Скачайте их вместе с `summary.json` через панель **Файлы** до завершения сессии.
 
-```python
-!.venv/bin/python -m benchmarks --mode course --method dense > results/dense-t4.json
-!.venv/bin/python -m benchmarks --mode course --method rtn > results/rtn-t4.json
-!.venv/bin/python -m benchmarks --mode course --method rtn_asym > results/rtn-asym-t4.json
-!.venv/bin/python -m benchmarks --mode course --method awq > results/awq-t4.json
-```
-
-Для каждого полного прогона требуется реализация соответствующего метода. `--repeats 3` повторяет каждый замер времени три раза в одном процессе. Прогресс отображается в выводе ячейки. JSON можно скачать через панель **Файлы** в Colab. [Поля JSON-отчёта](../results/README.md)
-
-Сводка отчётов в Markdown-таблицах, включая before/after для отчётов `--mode gemm` разных коммитов:
-
-```python
-!.venv/bin/python -m benchmarks.summary results/*.json --json results/summary.json
-```
-
-[Сводка и A/B](../README.md#summary-and-ab) · [Профилирование](profiling.md)
-
-Для полного набора тестов `!.venv/bin/python -m tests` требуются GEMM, INT4 packing и RTN quantize+pack.
+[Структура JSON](../results/README.md#структура-json) · [Профилирование на T4](profiling.md)

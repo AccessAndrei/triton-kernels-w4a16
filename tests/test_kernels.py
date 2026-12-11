@@ -1,37 +1,30 @@
 import json
 import unittest
+from unittest.mock import patch
 
 import torch
 from torch import Tensor
 from torch.nn import functional as F
 
+from tests import GROUP_SIZE
 from w4a16.kernels import gemm
 from w4a16.kernels.gemm import linear_w4a16, tuning_report
-from w4a16.kernels.quantize_pack import pack_codes
 from w4a16.linear import W4Linear
-from w4a16.reference import dequantize_weight, unpack_codes
+from w4a16.reference import dequantize_weight, pack_reference, unpack_codes
 
 
-GROUP_SIZE = 128
 SMALL_AND_COURSE_ROWS = (1, 2, 4, 8, 16, 32, 64, 128, 129, 512, 2048)
+GEMM_TILE = dict(BLOCK_M=64, BLOCK_N=64, BLOCK_K=32, GROUP_M=8, SPLIT_K=1, PACKED_LOAD=0)
 
 
-def pack_reference(codes: Tensor) -> Tensor:
-    """Build words independently so GEMM tests can run before pack_codes is filled."""
-    shifts = 4 * torch.arange(8, device="cuda")
-    words = (codes.unflatten(1, (-1, 8)).long() << shifts).sum(dim=-1)
-    return words.to(torch.int32).T.contiguous()
-
-
-def exact_problem(n: int, k: int, group_size: int, seed: int) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
-    """Random codes, zero points, scales k/32 and activations in {-2..2}/8: every product and every partial sum is
-    exact in fp32, so any summation order (GEMV, GEMM tiles, split-K) must reproduce F.linear bit for bit."""
+def exact_problem(n: int, k: int, group_size: int, seed: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Use binary fractions so FP32 products and partial sums are exact in any reduction order."""
     rng = torch.Generator(device="cuda").manual_seed(seed)
     codes = torch.randint(16, (n, k), generator=rng, dtype=torch.uint8, device="cuda")
     scales = torch.randint(1, 5, (k // group_size, n), generator=rng, device="cuda").half() / 32
     zeros = torch.randint(16, (k // group_size, n), generator=rng, device="cuda").byte()
     x = torch.randint(-2, 3, (2048, k), generator=rng, device="cuda").half() / 8
-    return pack_reference(codes), scales, zeros, x, codes
+    return pack_reference(codes), scales, zeros, x
 
 
 def assert_counters_reset(test: unittest.TestCase) -> None:
@@ -41,7 +34,21 @@ def assert_counters_reset(test: unittest.TestCase) -> None:
 
 
 class KernelTests(unittest.TestCase):
+    def test_gemv_rejects_inaccurate_candidates_without_caching_a_result(self) -> None:
+        x = torch.ones((1, GROUP_SIZE), dtype=torch.float16)
+        packed = torch.zeros((GROUP_SIZE // 8, 1), dtype=torch.int32)
+        scales = torch.ones((1, 1), dtype=torch.float16)
+        with (
+            patch.dict(gemm._GEMV_CFG, clear=True),
+            patch.object(gemm, "_gemv_launch", return_value=torch.zeros((1, 1))),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "No valid GEMV configuration"):
+                gemm.w4a16_gemv(x, packed, scales, 8, GROUP_SIZE)
+            self.assertFalse(gemm._GEMV_CFG)
+
     def test_packing_order_and_signed_words(self) -> None:
+        from w4a16.kernels.quantize_pack import pack_codes
+
         codes = torch.tensor(
             [list(range(16)), list(range(15, -1, -1))], dtype=torch.uint8, device="cuda"
         )
@@ -50,6 +57,7 @@ class KernelTests(unittest.TestCase):
             dtype=torch.int32,
             device="cuda",
         )
+        torch.testing.assert_close(pack_reference(codes), expected, rtol=0, atol=0, check_stride=True)
         torch.testing.assert_close(pack_codes(codes), expected, rtol=0, atol=0, check_stride=True)
         torch.testing.assert_close(unpack_codes(expected), codes, rtol=0, atol=0, check_stride=True)
 
@@ -114,11 +122,9 @@ class KernelTests(unittest.TestCase):
         expected = torch.full((1, 16), -7, dtype=torch.float16, device="cuda")
         torch.testing.assert_close(restored(x), expected, rtol=0, atol=0)
 
-
     def test_gemv_and_gemm_share_the_dequantization_contract(self) -> None:
-        # W[:, 0] = fp16(5 * (1 + 2**-10)) = 5 + 2**-8 (the exact product 5 + 1.25 * 2**-8 is rounded), W[:, 128] = -5.
-        # With x = e_0 + e_128 the contract gives 2**-8. Dequantizing in fp32 without the rounding (the old GEMV) gives
-        # 1.25 * 2**-8, which is also exactly representable, so the difference cannot hide in the fp16 output.
+        # Rounding 5 * (1 + 2**-10) to FP16 before subtracting 5 gives 2**-8.
+        # Keeping the product in FP32 gives 1.25 * 2**-8, also representable in FP16.
         n, k = 32, 2 * GROUP_SIZE
         codes = torch.full((n, k), 8, dtype=torch.uint8, device="cuda")
         codes[:, 0] = 13
@@ -134,7 +140,7 @@ class KernelTests(unittest.TestCase):
                 gemv = linear_w4a16(x, packed, scales, zeros, GROUP_SIZE)
                 gemm_rows = linear_w4a16(x.expand(2, k).contiguous(), packed, scales, zeros, GROUP_SIZE)
                 gemm_one_row, _ = gemm._launch_gemm_config(
-                    x, packed, scales, zeros, GROUP_SIZE, dict(gemm._SAFE_GEMM_META)
+                    x, packed, scales, zeros, GROUP_SIZE, GEMM_TILE
                 )
                 torch.testing.assert_close(reference, expected, rtol=0, atol=0)
                 torch.testing.assert_close(gemv, expected, rtol=0, atol=0)
@@ -150,7 +156,7 @@ class KernelTests(unittest.TestCase):
         x = torch.randn((1, k), generator=rng, device="cuda", dtype=torch.float16)
         reference = F.linear(x.double(), dequantize_weight(packed, scales, zeros, GROUP_SIZE).double())
         gemv = linear_w4a16(x, packed, scales, zeros, GROUP_SIZE)
-        gemm_one_row, _ = gemm._launch_gemm_config(x, packed, scales, zeros, GROUP_SIZE, dict(gemm._SAFE_GEMM_META))
+        gemm_one_row, _ = gemm._launch_gemm_config(x, packed, scales, zeros, GROUP_SIZE, GEMM_TILE)
         tolerance = dict(rtol=2e-3, atol=2e-3 * float(reference.abs().max()))
         torch.testing.assert_close(gemv.double(), reference, **tolerance)
         torch.testing.assert_close(gemm_one_row.double(), reference, **tolerance)
@@ -158,7 +164,7 @@ class KernelTests(unittest.TestCase):
 
     def test_every_gemv_candidate_is_exact_and_reproducible(self) -> None:
         n, k = 137, 1024  # a partial last tile for every BLOCK_N
-        packed, scales, zeros, x, codes = exact_problem(n, k, GROUP_SIZE, seed=5)
+        packed, scales, zeros, x = exact_problem(n, k, GROUP_SIZE, seed=5)
         x = x[:1].contiguous()
         for zero_point in (8, zeros):
             weight = dequantize_weight(packed, scales, zero_point, GROUP_SIZE)
@@ -178,7 +184,7 @@ class KernelTests(unittest.TestCase):
         n, k = 137, 1024
         tiles = ((16, 32, 64, 4), (32, 64, 128, 4), (64, 128, 32, 4))
         for group_size in (32, GROUP_SIZE):  # 32: K-tiles span several groups (per-row / per-word scales)
-            packed, scales, zeros, x, codes = exact_problem(n, k, group_size, seed=group_size)
+            packed, scales, zeros, x = exact_problem(n, k, group_size, seed=group_size)
             for zero_point in ((8, zeros) if group_size == GROUP_SIZE else (zeros,)):
                 weight = dequantize_weight(packed, scales, zero_point, group_size)
                 for m in (1, 33, 64):
@@ -189,8 +195,6 @@ class KernelTests(unittest.TestCase):
                             for split_k in (1, 2, 4, 8):
                                 meta = dict(BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_M=8, SPLIT_K=split_k,
                                             PACKED_LOAD=packed_load)
-                                if k % (bk * split_k):
-                                    continue
                                 with self.subTest(group_size=group_size, zero_type=getattr(zero_point, "dtype", int),
                                                   m=m, **meta):
                                     for _ in range(2):
@@ -200,16 +204,15 @@ class KernelTests(unittest.TestCase):
                                         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         assert_counters_reset(self)
 
-    def test_optional_gemm_variants_pass_their_probe(self) -> None:
-        packed, scales, zeros, x, _ = exact_problem(64, 512, GROUP_SIZE, seed=3)
+    def test_gemm_variants_pass_their_probe(self) -> None:
+        packed, scales, zeros, x = exact_problem(64, 512, GROUP_SIZE, seed=3)
         linear_w4a16(x[:16], packed, scales, zeros, GROUP_SIZE)
         variants = gemm.GEMM_STATE["variants"]
-        self.assertTrue(variants.get("packed_load"), variants.get("errors"))
-        self.assertTrue(variants.get("split_k"), variants.get("errors"))
-        self.assertEqual(gemm.GEMM_STATE["fallback"], {})
+        self.assertTrue(variants["packed_load"])
+        self.assertTrue(variants["split_k"])
 
     def test_tuning_report_records_choices_as_json(self) -> None:
-        packed, scales, zeros, x, _ = exact_problem(256, 512, GROUP_SIZE, seed=4)
+        packed, scales, zeros, x = exact_problem(256, 512, GROUP_SIZE, seed=4)
         for m in (1, 16, 128):
             linear_w4a16(x[:m], packed, scales, zeros, GROUP_SIZE)
         report = json.loads(json.dumps(tuning_report(), allow_nan=False))

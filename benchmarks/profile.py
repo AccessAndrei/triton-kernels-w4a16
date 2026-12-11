@@ -17,6 +17,9 @@ from contextlib import nullcontext
 import torch
 from torch.nn import functional as F
 
+from benchmarks import positive_int
+from w4a16.methods import METHODS
+
 KERNELS = ("gemm", "gemv", "dense")
 ZERO_POINTS = ("scalar", "grouped")
 RANGE = "w4a16-profile"
@@ -32,7 +35,7 @@ SM75_LIMITS = {
     "smem_alloc_unit": 256,
 }
 _TORCH_LIMITS = {"regs_per_sm": "regs_per_multiprocessor", "smem_per_sm": "shared_memory_per_multiprocessor"}
-_REPORT_KEYS = {"M_BUCKET", "N", "K", "arg_dtypes", "num_warps", "num_stages", "fallback"}
+_REPORT_KEYS = {"M_BUCKET", "N", "K", "arg_dtypes", "num_warps", "num_stages"}
 
 
 def _log(message: str) -> None:
@@ -126,20 +129,16 @@ def _ideal_bytes(kernel: str, m: int, n: int, k: int, group_size: int, grouped: 
     return {"read": 2 * m * k + weights, "write": 2 * m * n}
 
 
-def _gemm_config(report: dict, m: int, n: int, k: int, scales, zeros) -> dict:
-    """The config the GEMM launch uses: its autotune cache entry, or the fixed safe config after a fallback."""
+def _gemm_config(report: dict, m: int, n: int, k: int, scales: torch.Tensor, zeros: int | torch.Tensor) -> dict:
+    """Look up the selected tile by shape and zero-point argument dtype."""
     from w4a16.kernels import gemm
 
-    reason = gemm.GEMM_STATE["fallback"].get(gemm._zero_key(zeros))
-    if reason is not None:
-        return dict(gemm._SAFE_GEMM_META, fallback=reason)
     key = (gemm._m_bucket(m), n, k)
-    hits = [e for e in report["gemm"]["autotuned"] if (e["M_BUCKET"], e["N"], e["K"]) == key]
     z_dtype = str((scales if isinstance(zeros, int) else zeros).dtype)  # z_ptr is the 4th tensor argument
-    hits = [e for e in hits if e["arg_dtypes"][3:4] == [z_dtype]] or hits
-    if not hits:
-        raise RuntimeError(f"no GEMM autotune entry for M={m}, N={n}, K={k}")
-    return hits[0]
+    for entry in report["gemm"]["autotuned"]:
+        if (entry["M_BUCKET"], entry["N"], entry["K"]) == key and entry["arg_dtypes"][3] == z_dtype:
+            return entry
+    raise RuntimeError(f"no GEMM autotune entry for M={m}, N={n}, K={k}, zero dtype={z_dtype}")
 
 
 def _gemv_compiled(cfg: dict, x, packed, scales, zeros, group_size: int, limits: dict) -> list[dict]:
@@ -148,7 +147,7 @@ def _gemv_compiled(cfg: dict, x, packed, scales, zeros, group_size: int, limits:
 
     n, k = packed.shape[1], x.shape[1]
     bn, sk = cfg["BLOCK_N"], cfg["SPLIT_K"]
-    reduce = cfg.get("REDUCE", gemm.REDUCE_IN_KERNEL)
+    reduce = cfg["REDUCE"]
     zmeta = gemm._zero_meta(zeros)
     y = torch.empty((1, n), device=x.device, dtype=torch.float16)
     if sk > 1:
@@ -227,27 +226,20 @@ def run_kernel(args: argparse.Namespace) -> dict[str, object]:
 
         report = gemm.tuning_report()
         path, config, compiled = args.kernel, None, []
-        if args.kernel != "dense":
-            cfg = gemm._GEMV_CFG.get((n, k, g, gemm._zero_key(zeros))) if m == 1 else None
-            if cfg is not None:
-                path = "gemv"
-                config = report["gemv"]["tuned"].get(f"{n}x{k}|{gemm._zero_key(zeros)}", cfg)
-                compiled = _gemv_compiled(cfg, x, packed, scales, zeros, g, limits)
-            else:  # M > 1, or no valid GEMV config
-                path = "gemm"
-                config = _gemm_config(report, m, n, k, scales, zeros)
-                meta = {key: value for key, value in config.items() if key not in _REPORT_KEYS}
-                launch = dict(num_warps=config.get("num_warps", 4), num_stages=config.get("num_stages", 2))
-                if args.packed_load is not None:
-                    path = "gemm_config"
-                    meta["PACKED_LOAD"] = args.packed_load
-                    config = dict(config, PACKED_LOAD=args.packed_load)
-                    if args.packed_load and not gemm.GEMM_STATE["variants"].get("packed_load"):
-                        _log("warning: the PACKED_LOAD=1 probe did not pass, see tuning.gemm.variants")
-                    fn = lambda: gemm._launch_gemm_config(x, packed, scales, zeros, g, meta, **launch)[0]
-                _, ck = gemm._launch_gemm_config(x, packed, scales, zeros, g, meta, **launch)
-                grid = (_cdiv(m, meta["BLOCK_M"]) * _cdiv(n, meta["BLOCK_N"]), meta.get("SPLIT_K", 1))
-                compiled = [_compiled("w4a16_gemm_kernel", ck, grid, limits)]
+        if args.kernel == "gemv":
+            config = gemm._GEMV_CFG[n, k, g, gemm._zero_key(zeros)]
+            compiled = _gemv_compiled(config, x, packed, scales, zeros, g, limits)
+        elif args.kernel == "gemm":
+            config = _gemm_config(report, m, n, k, scales, zeros).copy()
+            meta = {key: value for key, value in config.items() if key not in _REPORT_KEYS}
+            launch = dict(num_warps=config["num_warps"], num_stages=config["num_stages"])
+            if args.packed_load is not None:
+                path = "gemm_config"
+                meta["PACKED_LOAD"] = config["PACKED_LOAD"] = args.packed_load
+                fn = lambda: gemm._launch_gemm_config(x, packed, scales, zeros, g, meta, **launch)[0]
+            _, ck = gemm._launch_gemm_config(x, packed, scales, zeros, g, meta, **launch)
+            grid = (_cdiv(m, meta["BLOCK_M"]) * _cdiv(n, meta["BLOCK_N"]), meta["SPLIT_K"])
+            compiled = [_compiled("w4a16_gemm_kernel", ck, grid, limits)]
 
         latency = time_cuda(fn, device=device)
         host_us = time_host(fn, device=device)
@@ -307,27 +299,21 @@ def _greedy_decoder(model, prompt_ids):
 
 
 def run_decode(args: argparse.Namespace) -> dict[str, object]:
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    from benchmarks.__main__ import MODEL_ID, MODEL_REVISION, PROMPT_TOKENS, _calibration_ids, _wikitext_ids
+    from benchmarks import model as lm
     from benchmarks.environment import collect_environment
     from w4a16.kernels.gemm import tuning_report
     from w4a16.linear import W4Linear
 
     tokens = args.decode_tokens
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID, revision=MODEL_REVISION, dtype=torch.float16, attn_implementation="sdpa"
-    ).cuda().eval()
-    model.tie_weights()
+    model, tokenizer = lm.load_llama()
     if args.method != "dense":
         from w4a16.methods import quantize_model
 
         _log(f"Preparing {args.method.upper()} weights")
-        calibration_ids = _calibration_ids(_wikitext_ids(tokenizer, "train")) if args.method == "awq" else None
+        calibration_ids = lm.calibration_ids(tokenizer) if args.method == "awq" else None
         quantize_model(model, method=args.method, group_size=args.group_size, calibration_ids=calibration_ids)
         model.eval()
-    prompt_ids = _wikitext_ids(tokenizer, "test")[:, :PROMPT_TOKENS].cuda()
+    prompt_ids = lm.wikitext_ids(tokenizer, "test")[:, :lm.PROMPT_TOKENS].cuda()
 
     _log(f"Decoding {tokens} tokens after a {prompt_ids.size(1)}-token prompt")
     with torch.inference_mode():
@@ -357,8 +343,8 @@ def run_decode(args: argparse.Namespace) -> dict[str, object]:
         "group_size": args.group_size,
         "activation_dtype": "float16",
         "quantized_projections": sum(isinstance(layer, W4Linear) for layer in model.modules()),
-        "model_id": MODEL_ID,
-        "model_revision": MODEL_REVISION,
+        "model_id": lm.MODEL_ID,
+        "model_revision": lm.MODEL_REVISION,
         "environment": collect_environment(prompt_ids.device),
         "prompt_tokens": prompt_ids.size(1),
         "warmup_tokens": DECODE_WARMUP,
@@ -370,15 +356,16 @@ def run_decode(args: argparse.Namespace) -> dict[str, object]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    parser = argparse.ArgumentParser(prog="python -m benchmarks.profile", description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
         "--kernel", choices=KERNELS,
         help="gemv: M = 1 and gemm: M > 1 through linear_w4a16, dense: F.linear on the dequantized weights.",
     )
-    parser.add_argument("--n", type=int, help="Output features N.")
-    parser.add_argument("--k", type=int, help="Input features K.")
-    parser.add_argument("--m", type=int, help="Activation rows M (gemv: 1).")
-    parser.add_argument("--group-size", type=int, default=128, help="Quantization group size G (default 128).")
+    parser.add_argument("--n", type=positive_int, help="Output features N.")
+    parser.add_argument("--k", type=positive_int, help="Input features K.")
+    parser.add_argument("--m", type=positive_int, help="Activation rows M (gemv: 1).")
+    parser.add_argument("--group-size", type=positive_int, default=128, help="Quantization group size G (default 128).")
     parser.add_argument(
         "--zero-point", choices=ZERO_POINTS, default="scalar",
         help="scalar: 8 as in symmetric RTN (default), grouped: random uint8 [K/G, N].",
@@ -387,32 +374,21 @@ def main() -> None:
         "--packed-load", type=int, choices=(0, 1),
         help="gemm only: launch the autotuned tile config directly with this PACKED_LOAD.",
     )
-    parser.add_argument("--iters", type=int, default=100, help="Calls in the measured region (default 100).")
+    parser.add_argument("--iters", type=positive_int, default=100, help="Calls in the measured region (default 100).")
     parser.add_argument(
         "--torch-profiler", action="store_true",
         help="Wrap the measured region in torch.profiler and print key_averages tables.",
     )
-    parser.add_argument(
-        "--decode-tokens", type=int, help="Profile N greedy decode steps of Llama-3.2-1B-Instruct instead.",
+    mode.add_argument(
+        "--decode-tokens", type=positive_int, help="Profile N greedy decode steps of Llama-3.2-1B-Instruct.",
     )
-    parser.add_argument("--method", help="Weights for --decode-tokens: dense, rtn, rtn_asym or awq.")
+    parser.add_argument("--method", choices=("dense", *METHODS), help="Model weights for --decode-tokens.")
     args = parser.parse_args()
-    if (args.kernel is None) == (args.decode_tokens is None):
-        parser.error("choose one of --kernel and --decode-tokens")
-    if args.iters < 1:
-        parser.error("--iters must be positive")
     if args.decode_tokens is not None:
-        if args.decode_tokens < 1:
-            parser.error("--decode-tokens must be positive")
         if any(v is not None for v in (args.n, args.k, args.m, args.packed_load)):
             parser.error("--n, --k, --m and --packed-load are only valid with --kernel")
         if args.method is None:
             parser.error("--method is required with --decode-tokens")
-        if args.method != "dense":
-            from w4a16.methods import METHODS
-
-            if args.method not in METHODS:
-                parser.error(f"invalid --method {args.method!r}, choose from dense, {', '.join(METHODS)}")
     else:
         if args.method is not None:
             parser.error("--method is only valid with --decode-tokens")
@@ -426,8 +402,8 @@ def main() -> None:
             parser.error(f"--kernel {args.kernel} needs --m")
         if args.kernel == "gemm" and args.m < 2:
             parser.error("--kernel gemm needs --m > 1 (M = 1 goes to the GEMV)")
-        if min(args.m, args.n, args.k, args.group_size) < 1 or args.k % 8 or args.k % args.group_size:
-            parser.error("--m, --n, --k must be positive, K divisible by 8 and by --group-size")
+        if args.k % 8 or args.k % args.group_size:
+            parser.error("K must be divisible by 8 and by --group-size")
         if args.packed_load is not None and args.kernel != "gemm":
             parser.error("--packed-load is only valid with --kernel gemm")
     if not torch.cuda.is_available():

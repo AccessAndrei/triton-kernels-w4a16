@@ -8,41 +8,27 @@ import sys
 import time
 from collections.abc import Callable
 from importlib.metadata import version
-from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from benchmarks import model as lm
+from benchmarks import positive_int
 from benchmarks.environment import GpuStateLog, collect_environment, utc_now
 from benchmarks.gemm import GemmTiming, kernel_error, time_interleaved
 from benchmarks.summary import report_summary, sanitize, size_class, spread
-try:
-    from w4a16.kernels.gemm import tuning_report
-except ImportError:  # older kernels (A/B runs against a base commit) have no report
-    def tuning_report() -> dict:
-        return {"available": False}
+from w4a16.kernels.gemm import tuning_report
 from w4a16.linear import W4Linear
+from w4a16.methods import METHOD_LABELS, METHODS, quantize_model
 from w4a16.reference import dequantize_weight
 
-if TYPE_CHECKING:
-    from transformers import PreTrainedTokenizerBase
-
-
-MODEL_ID = "unsloth/Llama-3.2-1B-Instruct"
-MODEL_REVISION = "0430e7102ae7f4fad2b056a4d5064abd985588fc"
-WIKITEXT_ID = "Salesforce/wikitext"
-WIKITEXT_CONFIG = "wikitext-2-raw-v1"
-WIKITEXT_REVISION = "b08601e04326c79dfdd32d625aee71d232d685c3"
 MODES = ("course", "gemm")
 DENSE = "dense"  # course-mode method without quantization
 DENSE_LABEL = "Dense FP16"
 ZERO_POINTS = ("scalar", "grouped")
 GROUP_SIZE = 128
-PROMPT_TOKENS = 128
-PERPLEXITY_WINDOW = 2048  # evaluate_perplexity's window: its M bucket is autotuned before measuring
 ACTIVATION_TOKENS = 512  # WikiText-2 test tokens whose layer-0 inputs measure the quantization error
-CALIBRATION = {"split": "train", "samples": 128, "tokens": 512, "seed": 0}
 # 128, 512 and 2048 are the assignment sizes. M = 1 is decode (GEMV).
 GEMM_ROWS = (1, 2, 4, 8, 16, 32, 64, 128, 512, 2048)
 KERNEL_REFERENCE = "F.linear on the dequantized FP16 weights of the same INT4 buffers"
@@ -59,23 +45,6 @@ Snapshot = Callable[[str], None]
 
 def _no_snapshot(_label: str) -> None:
     """Default snapshot callback: record nothing."""
-
-
-def _wikitext_ids(tokenizer: "PreTrainedTokenizerBase", split: str) -> Tensor:
-    from datasets import load_dataset
-
-    data = load_dataset(WIKITEXT_ID, WIKITEXT_CONFIG, split=split, revision=WIKITEXT_REVISION)
-    return tokenizer(
-        "\n\n".join(data["text"]), add_special_tokens=False, return_tensors="pt", verbose=False
-    ).input_ids
-
-
-def _calibration_ids(train_ids: Tensor) -> Tensor:
-    tokens = train_ids[0]
-    length = CALIBRATION["tokens"]
-    rng = torch.Generator().manual_seed(CALIBRATION["seed"])
-    starts = torch.randint(tokens.numel() - length + 1, (CALIBRATION["samples"],), generator=rng)
-    return torch.stack([tokens[start : start + length] for start in starts.tolist()])
 
 
 def _release_cuda_memory() -> None:
@@ -102,15 +71,10 @@ def _weight_breakdown(module: nn.Module) -> dict[str, int]:
     return breakdown
 
 
-def _weight_bytes(module: nn.Module) -> int:
-    """Count persistent tensor storage, including a tied embedding only once."""
-    return _weight_breakdown(module)["total_bytes"]
-
-
 def _projection_storage(weight: Tensor, layer: W4Linear) -> dict[str, int | float]:
     dense_bytes = weight.nbytes
     packed_bytes = layer.packed.nbytes
-    w4_bytes = _weight_bytes(layer)
+    w4_bytes = _weight_breakdown(layer)["total_bytes"]
     return {
         "dense_weight_bytes": dense_bytes,
         "packed_weight_bytes": packed_bytes,
@@ -125,18 +89,18 @@ def _projection_storage(weight: Tensor, layer: W4Linear) -> dict[str, int | floa
 def _gemm_case(
     m: int, timings: dict[str, list[GemmTiming]], error: tuple[float, float] | None
 ) -> dict[str, object]:
-    """One M: medians over repeats in the legacy keys, per-repeat values and their spread."""
+    """Collect per-run timings, medians and dispersion for one activation shape."""
+    case: dict[str, object] = {"m": m, "regime": "gemv" if m == 1 else "gemm", "size_class": size_class(m)}
     repeats: dict[str, list[float]] = {}
     for name, samples in timings.items():
         repeats[f"{name}_p50_us"] = [sample.latency.p50_us for sample in samples]
         repeats[f"{name}_p90_us"] = [sample.latency.p90_us for sample in samples]
         repeats[f"{name}_host_us"] = [sample.host_us for sample in samples]
-    case: dict[str, object] = {"m": m, "regime": "gemv" if m == 1 else "gemm", "size_class": size_class(m)}
-    for name in timings:
         case[f"{name}_latency"] = {
             "p50_us": statistics.median(repeats[f"{name}_p50_us"]),
             "p90_us": statistics.median(repeats[f"{name}_p90_us"]),
         }
+        case[f"{name}_host_us"] = statistics.median(repeats[f"{name}_host_us"])
     if "w4a16" in timings:
         case["speedup_vs_dense"] = case["dense_latency"]["p50_us"] / case["w4a16_latency"]["p50_us"]
         repeats["speedup_vs_dense"] = [
@@ -149,8 +113,6 @@ def _gemm_case(
             w4a16_relative_l2_error=relative_l2,
             kernel_error={"max_abs": max_abs, "relative_l2": relative_l2, "reference": KERNEL_REFERENCE},
         )
-    for name in timings:
-        case[f"{name}_host_us"] = statistics.median(repeats[f"{name}_host_us"])
     case["repeats"] = repeats
     case["stats"] = {key: spread(values) for key, values in repeats.items()}
     return case
@@ -277,8 +239,6 @@ def _combine_rounds(rounds: list[dict[str, float]]) -> dict[str, object]:
 def _measure_model(
     model: nn.Module, test_ids: Tensor, *, repeats: int, variant: str, snapshot: Snapshot
 ) -> dict[str, object]:
-    from benchmarks.model import benchmark_generation, evaluate_perplexity
-
     device = test_ids.device
     breakdown = _weight_breakdown(model)
     _release_cuda_memory()
@@ -287,7 +247,7 @@ def _measure_model(
 
     snapshot(f"{variant} generation: before")
     generation = _combine_rounds(
-        [benchmark_generation(model, test_ids[:, :PROMPT_TOKENS]) for _ in range(repeats)]
+        [lm.benchmark_generation(model, test_ids[:, :lm.PROMPT_TOKENS]) for _ in range(repeats)]
     )
     snapshot(f"{variant} generation: after")
     memory.update(
@@ -298,12 +258,12 @@ def _measure_model(
 
     # Autotune the perplexity window's M bucket outside the measured region.
     with torch.inference_mode():
-        model(input_ids=test_ids[:, :PERPLEXITY_WINDOW], use_cache=False, logits_to_keep=1)
+        model(input_ids=test_ids[:, :lm.PERPLEXITY_WINDOW], use_cache=False, logits_to_keep=1)
     _release_cuda_memory()
     torch.cuda.reset_peak_memory_stats(device)
     memory["perplexity_allocated_before_bytes"] = torch.cuda.memory_allocated(device)
     snapshot(f"{variant} perplexity: before")
-    perplexity = evaluate_perplexity(model, test_ids)._asdict()
+    perplexity = lm.evaluate_perplexity(model, test_ids)._asdict()
     snapshot(f"{variant} perplexity: after")
     peak = torch.cuda.max_memory_allocated(device)
     memory.update(
@@ -369,17 +329,8 @@ def run_gemm(
 def run(
     method: str, *, rows: tuple[int, ...] = GEMM_ROWS, repeats: int = 1, snapshot: Snapshot = _no_snapshot
 ) -> dict[str, object]:
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    from w4a16.methods import METHOD_LABELS, quantize_model
-
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID, revision=MODEL_REVISION, dtype=torch.float16, attn_implementation="sdpa"
-    ).cuda().eval()
-    model.tie_weights()
-
-    test_ids = _wikitext_ids(tokenizer, "test").cuda()
+    model, tokenizer = lm.load_llama()
+    test_ids = lm.wikitext_ids(tokenizer, "test").cuda()
     print("Measuring dense FP16 model", file=sys.stderr, flush=True)
     model_metrics = {"dense": _measure_model(model, test_ids, repeats=repeats, variant="dense", snapshot=snapshot)}
 
@@ -396,11 +347,11 @@ def run(
         activations = _layer0_inputs(model, test_ids[:, :ACTIVATION_TOKENS])
 
         print(f"Preparing {method.upper()} weights", file=sys.stderr, flush=True)
-        quantization = {"method": method, "label": METHOD_LABELS.get(method, method), "group_size": GROUP_SIZE}
+        quantization = {"method": method, "label": METHOD_LABELS[method], "group_size": GROUP_SIZE}
         calibration_ids = None
         if method == "awq":
-            calibration_ids = _calibration_ids(_wikitext_ids(tokenizer, "train"))
-            quantization["calibration"] = {"dataset": WIKITEXT_ID, "config": WIKITEXT_CONFIG, **CALIBRATION}
+            calibration_ids = lm.calibration_ids(tokenizer)
+            quantization["calibration"] = lm.CALIBRATION.copy()
         info: dict = {}
         quantize_model(model, method=method, group_size=GROUP_SIZE, calibration_ids=calibration_ids, info=info)
         model.eval()
@@ -424,9 +375,9 @@ def run(
         "group_size": GROUP_SIZE,
         "activation_dtype": "float16",
         "quantized_projections": sum(isinstance(layer, W4Linear) for layer in model.modules()),
-        "model_id": MODEL_ID,
-        "model_revision": MODEL_REVISION,
-        "wikitext_revision": WIKITEXT_REVISION,
+        "model_id": lm.MODEL_ID,
+        "model_revision": lm.MODEL_REVISION,
+        "wikitext_revision": lm.WIKITEXT_REVISION,
         **_runtime_metadata(),
         "transformers": version("transformers"),
         "quantization": quantization,
@@ -435,38 +386,25 @@ def run(
     }
 
 
-def _positive_int(text: str) -> int:
-    try:
-        value = int(text)
-    except ValueError:
-        value = 0
-    if value < 1:
-        raise argparse.ArgumentTypeError(f"expected an integer >= 1, got {text!r}")
-    return value
-
-
 def _rows(text: str) -> tuple[int, ...]:
     try:
-        rows = [int(item) for item in text.split(",")]
-    except ValueError:
-        rows = []
-    if not rows or min(rows) < 1:
-        raise argparse.ArgumentTypeError(f"expected comma-separated positive integers, got {text!r}")
-    return tuple(dict.fromkeys(rows))
+        return tuple(dict.fromkeys(positive_int(item) for item in text.split(",")))
+    except (ValueError, argparse.ArgumentTypeError) as error:
+        raise argparse.ArgumentTypeError(f"expected comma-separated positive integers, got {text!r}") from error
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(prog="python -m benchmarks", description=__doc__)
     parser.add_argument(
         "--mode", choices=MODES, default="course",
         help="Full Llama benchmark (default) or GEMM with synthetic weights.",
     )
     parser.add_argument(
-        "--method",
-        help="Weights for the full Llama benchmark: dense (FP16 only), rtn, rtn_asym or awq.",
+        "--method", choices=(DENSE, *METHODS),
+        help="Weights for the full Llama benchmark. Use dense for FP16 only.",
     )
     parser.add_argument(
-        "--repeats", type=_positive_int, default=1,
+        "--repeats", type=positive_int, default=1,
         help="In-process repetitions of every timed measurement (default 1). Latency keys hold the median.",
     )
     parser.add_argument(
@@ -474,7 +412,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Comma-separated GEMM row counts M (default %(default)s).",
     )
     parser.add_argument(
-        "--zero-point", choices=("scalar", "grouped", "both"),
+        "--zero-point", choices=(*ZERO_POINTS, "both"),
         help="Zero points of the synthetic weights in gemm mode: scalar 8, grouped uint8 [K/G, N] "
              "or both (default).",
     )
@@ -487,12 +425,6 @@ def main() -> None:
     if args.mode == "course":
         if args.method is None:
             parser.error("--method is required in course mode")
-
-        from w4a16.methods import METHODS
-
-        methods = (DENSE, *METHODS)
-        if args.method not in methods:
-            parser.error(f"invalid --method {args.method!r}, choose from {', '.join(methods)}")
         if args.zero_point is not None:
             parser.error("--zero-point is only valid in gemm mode")
     else:

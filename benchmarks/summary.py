@@ -22,7 +22,6 @@ GEMM_CONFIG_KEYS = ("BLOCK_M", "BLOCK_N", "BLOCK_K", "GROUP_M", "SPLIT_K", "PACK
 GEMV_CONFIG_KEYS = ("BLOCK_N", "BLOCK_K", "SPLIT_K", "REDUCE", "num_warps")
 
 
-# ----------------------------- statistics shared with the benchmark CLI -----------------------------
 def size_class(m: int) -> str:
     """'course' for M = 128, 512, 2048, 'small_m' for M < 128, 'other' for the remaining M."""
     if m in COURSE_ROWS:
@@ -87,7 +86,7 @@ def gemm_geomean_speedup(gemm: Iterable[dict]) -> dict[str, float | None]:
 
 
 def _zero_point(report: dict, entry: dict) -> str | None:
-    # Reports from before the zero_point key: the gemm mode only had the scalar zero point.
+    # Synthetic reports without an explicit zero point use the scalar offset 8.
     return entry.get("zero_point") or ("scalar" if report.get("mode") == "gemm" else None)
 
 
@@ -104,7 +103,6 @@ def report_summary(report: dict) -> dict:
     return summary
 
 
-# ----------------------------- across reports -----------------------------
 def _get(data: object, *path: str) -> object:
     for key in path:
         if not isinstance(data, dict):
@@ -336,10 +334,9 @@ def summarize(reports: list[tuple[str, dict]]) -> dict:
     }
 
 
-# ----------------------------- Markdown -----------------------------
 def _cell(stats: dict | None, fmt: Callable[[float], str]) -> str:
     if not stats:
-        return "—"
+        return "-"
     if stats["n"] > 1 and stats["std"] is not None:
         return f"{fmt(stats['median'])} ± {fmt(stats['std'])}"
     return fmt(stats["median"])
@@ -354,17 +351,18 @@ def _table(header: list[str], rows: list[list[str]]) -> list[str]:
 
 
 def _ratio(value: float | None) -> str:
-    return "—" if value is None else f"{value:.3f}"
+    return "-" if value is None else f"{value:.3f}"
 
 
 def render_markdown(summary: dict) -> str:
-    lines = ["Медиана по запускам; `± std` при n > 1.", ""]
+    lines = ["В таблицах приведены медианы по запускам. При n > 1 указано и стандартное отклонение (± std).", ""]
     models = summary["models"]
     if models:
         header = ["Metric", *(f"{v['label']} (n={len(v['reports'])})" for v in models.values())]
         rows = [
             [label, *(_cell(variant["metrics"][key], fmt) for variant in models.values())]
             for key, label, fmt, _ in MODEL_METRICS
+            if any(variant["metrics"][key] for variant in models.values())
         ]
         lines += ["## Model comparison", "", *_table(header, rows), ""]
 
@@ -383,7 +381,7 @@ def render_markdown(summary: dict) -> str:
         versions = [version or "unknown" for version in table["versions"]]
         lines += [f"## GEMM: {table['label']} (n={len(table['reports'])})", ""]
         if len(versions) > 1:
-            lines += [f"Смешаны версии кода {', '.join(versions)}: сравнение версий — в разделе A/B.", ""]
+            lines += [f"Сравнение версий {', '.join(versions)} приведено в разделе A/B.", ""]
         lines += _table(header, body)
         speedup = table["gemm_geomean_speedup"]
         if any(speedup.values()):
@@ -420,7 +418,7 @@ def render_markdown(summary: dict) -> str:
 
 
 def load_reports(paths: Iterable[Path]) -> list[tuple[str, dict]]:
-    """Read benchmark reports; skip files that are not one (e.g. an earlier --json output)."""
+    """Read individual benchmark reports and skip aggregate JSON files."""
     reports = []
     for path in paths:
         try:
@@ -436,7 +434,9 @@ def load_reports(paths: Iterable[Path]) -> list[tuple[str, dict]]:
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Summarise benchmark JSON reports as Markdown tables.")
+    parser = argparse.ArgumentParser(
+        prog="python -m benchmarks.summary", description="Summarise benchmark JSON reports as Markdown tables."
+    )
     parser.add_argument("reports", nargs="+", type=Path, help="JSON reports of python -m benchmarks")
     parser.add_argument("--json", type=Path, help="also write the aggregated numbers to this JSON file")
     args = parser.parse_args(argv)

@@ -6,21 +6,21 @@ from torch import Tensor
 from torch.nn import functional as F
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from tests.test_kernels import GROUP_SIZE, pack_reference
+from tests import GROUP_SIZE
 from w4a16.kernels.quantize_pack import pack_codes
 from w4a16.linear import W4Linear
 from w4a16.llama import llama_projection_paths
 from w4a16.methods import quantize_model
 from w4a16.methods.awq.quantize import (
     AWQConfig,
-    _replace_projections,
     awq_apply_scale,
     awq_calibrate_model_,
     pseudo_quantize_tensor,
     quantize_asymmetric,
     quantize_pack_asymmetric,
+    replace_projections_asymmetric,
 )
-from w4a16.reference import dequantize_weight
+from w4a16.reference import dequantize_weight, pack_reference
 
 BUFFERS = ("packed", "scales", "zeros")
 
@@ -52,7 +52,7 @@ def _llama_like_weight(n: int, k: int, seed: int = 0) -> Tensor:
 
 
 def _reference(weight: Tensor, group_size: int) -> tuple[Tensor, Tensor, Tensor]:
-    """The previous AWQ path: PyTorch codes and words built independently of the Triton kernels."""
+    """Quantize and pack with PyTorch independently of the Triton kernels."""
     codes, scales, zeros = quantize_asymmetric(weight, group_size)
     return pack_reference(codes), scales, zeros
 
@@ -76,18 +76,11 @@ class AWQTests(unittest.TestCase):
         )
 
     def test_calibrated_llama_runs_through_all_projections(self) -> None:
-        config = LlamaConfig(
-            vocab_size=32, hidden_size=128, intermediate_size=256,
-            num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
-            tie_word_embeddings=True,
-        )
-        torch.manual_seed(0)
-        model = LlamaForCausalLM(config).cuda().half().eval()
-        model.tie_weights()
+        model = _tiny_llama()
         embedding = model.model.embed_tokens.weight
         paths = llama_projection_paths(model)
         calibration_ids = torch.randint(
-            config.vocab_size, (16, 32), generator=torch.Generator().manual_seed(0)
+            model.config.vocab_size, (16, 32), generator=torch.Generator().manual_seed(0)
         )
 
         self.assertIs(
@@ -108,19 +101,19 @@ class AWQTests(unittest.TestCase):
             x = torch.ones((1, 5, layer.in_features), dtype=torch.float16, device="cuda")
             torch.testing.assert_close(layer(x), F.linear(x, weight), rtol=0.01, atol=0.02)
             logits = model(input_ids=calibration_ids[:1, :5].cuda(), use_cache=False).logits
-        self.assertEqual(logits.shape, (1, 5, config.vocab_size))
+        self.assertEqual(logits.shape, (1, 5, model.config.vocab_size))
         self.assertTrue(torch.isfinite(logits).all())
 
 
 class FusedQuantizePackTests(unittest.TestCase):
-    """quantize_pack_asymmetric against quantize_asymmetric + independent packing, bit for bit."""
+    """Compare fused asymmetric packing with the PyTorch reference bit for bit."""
 
     def assert_matches_reference(
         self, weight: Tensor, group_size: int
     ) -> tuple[Tensor, Tensor, Tensor]:
         actual = quantize_pack_asymmetric(weight, group_size)
         for name, value, expected in zip(BUFFERS, actual, _reference(weight, group_size)):
-            # Row-major layout, not exact strides: a size-1 dim (K/G = 1 or N = 1) may carry any stride.
+            # A size-one dimension can have any stride in a contiguous tensor.
             self.assertTrue(value.is_contiguous(), name)
             torch.testing.assert_close(
                 value, expected, rtol=0, atol=0,
@@ -193,10 +186,8 @@ class FusedQuantizePackTests(unittest.TestCase):
         self.assertEqual(int(zeros[0, names.index("only positive")]), 0)
         w_hat = dequantize_weight(packed, scales, zeros, g)
         self.assertEqual(int(w_hat[names.index("all zero")].count_nonzero()), 0)
-        # The range contains 0, so every weight is reproduced to within one step of its group (half a step plus
-        # rounding of the FP16 scale). Before, one-sided and constant groups saturated: e.g. "constant" came back as
-        # ~1e-5 instead of 0.5 and "only positive" as 15 * (max - min) / 15 = 0.9 for every value.
-        # "zero to fp16 max" is excluded: 15 * fp16(65504 / 15) = 65520 overflows FP16 when dequantized.
+        # Allow one quantization step for code and scale rounding.
+        # For "zero to fp16 max", 15 * fp16(65504 / 15) = 65520 overflows FP16.
         error = (w_hat.float() - weight.float()).abs().amax(dim=1)
         for i, name in enumerate(names):
             if name == "zero to fp16 max":
@@ -255,19 +246,16 @@ class FusedQuantizePackTests(unittest.TestCase):
                 quantize_pack_asymmetric(value, group_size)
 
     def test_replace_projections_stores_the_reference_buffers(self) -> None:
-        config = LlamaConfig(
-            vocab_size=32, hidden_size=128, intermediate_size=256,
-            num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
-            tie_word_embeddings=True,
-        )
-        torch.manual_seed(0)
-        model = LlamaForCausalLM(config).cuda().half().eval()
+        model = _tiny_llama()
+        # A zero projection must pass the first block's relative-error check.
+        with torch.no_grad():
+            model.model.layers[0].self_attn.q_proj.weight.zero_()
         paths = llama_projection_paths(model)
         expected = {
             path: _reference(model.get_submodule(path).weight, GROUP_SIZE) for path in paths
         }
 
-        _replace_projections(model, GROUP_SIZE)
+        replace_projections_asymmetric(model, GROUP_SIZE)
 
         for path in paths:
             layer = model.get_submodule(path)
@@ -281,11 +269,8 @@ class FusedQuantizePackTests(unittest.TestCase):
                 )
 
 
-
 class AWQScalingTests(unittest.TestCase):
-    """AWQ only re-parametrises the FP16 model before quantization: prev(x) / s feeds linears whose input columns are
-    multiplied by s. These tests check that the function is preserved and that the recorded scales are the applied
-    ones."""
+    """Verify that scaling preserves decoder outputs and records the applied scales."""
 
     def test_apply_scale_preserves_each_decoder_layer_for_arbitrary_scales(self) -> None:
         model = _tiny_llama(torch.float32, layers=1)

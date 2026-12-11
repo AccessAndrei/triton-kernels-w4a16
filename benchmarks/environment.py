@@ -1,23 +1,22 @@
-"""Record the code version, software, hardware and GPU clock state of a benchmark run.
-
-Nothing here raises: what cannot be determined is recorded as None. Reports
-must not identify people, so no user names, hostnames, home paths, emails or
-git remotes are recorded.
-"""
+"""Collect benchmark metadata and GPU snapshots without recording personal paths."""
 
 import os
 import platform
 import re
 import subprocess
+from contextlib import suppress
 from datetime import datetime, timezone
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ("torch", "triton", "transformers", "datasets", "numpy")
-ENV_VARS = ("CUDA_VISIBLE_DEVICES", "PYTORCH_CUDA_ALLOC_CONF", "CUBLAS_WORKSPACE_CONFIG")  # and TRITON_*
+ENV_VARS = (
+    "CUDA_VISIBLE_DEVICES", "PYTORCH_CUDA_ALLOC_CONF", "CUBLAS_WORKSPACE_CONFIG",
+    "TRITON_ALWAYS_COMPILE", "TRITON_CACHE_DIR", "TRITON_INTERPRET",
+)
 GPU_FIELDS = (
     "clocks.sm", "clocks.mem", "clocks.max.sm", "clocks.max.mem", "temperature.gpu", "power.draw",
     "power.limit", "enforced.power.limit", "pstate", "utilization.gpu", "memory.used",
@@ -25,6 +24,8 @@ GPU_FIELDS = (
 # Newer drivers renamed clocks_throttle_reasons to clocks_event_reasons. Bitmask, e.g. 0x4 = SW power cap.
 REASON_FIELDS = ("clocks_event_reasons.active", "clocks_throttle_reasons.active")
 TIMEOUT_S = 10
+COMMAND_ERRORS = (OSError, subprocess.SubprocessError, ValueError)
+CUDA_ERRORS = (AssertionError, AttributeError, RuntimeError)
 
 
 def utc_now() -> str:
@@ -65,7 +66,7 @@ def git_info() -> dict[str, str | bool | None]:
     for key, command in commands.items():
         try:
             output = _run(command)
-        except Exception:
+        except COMMAND_ERRORS:
             info[key] = None
         else:
             info[key] = bool(output) if key == "dirty" else output
@@ -75,7 +76,7 @@ def git_info() -> dict[str, str | bool | None]:
 def _package_version(name: str) -> str | None:
     try:
         return version(name)
-    except Exception:
+    except (PackageNotFoundError, OSError):
         return None
 
 
@@ -92,11 +93,11 @@ def _parse(value: str) -> int | float | str | None:
 
 
 def nvidia_smi(fields: tuple[str, ...], gpu_id: str | None = None) -> list[int | float | str | None]:
-    """Query nvidia-smi for one GPU. Raises if nvidia-smi is missing or rejects a field."""
+    """Read exactly one GPU, even if CUDA did not supply a UUID."""
     command = ["nvidia-smi", f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"]
     if gpu_id:
         command.append(f"--id={gpu_id}")
-    line = _run(command).splitlines()[0]
+    (line,) = _run(command).splitlines()
     values = line.split(",")
     if len(values) != len(fields):
         raise ValueError(f"expected {len(fields)} values, got {line!r}")
@@ -104,57 +105,57 @@ def nvidia_smi(fields: tuple[str, ...], gpu_id: str | None = None) -> list[int |
 
 
 def gpu_query_id(device: torch.device | None = None) -> str | None:
-    """nvidia-smi --id of the GPU torch uses. The UUID, because CUDA and nvidia-smi may number GPUs differently."""
+    """Identify the CUDA device by UUID since GPU indices can differ across tools."""
     try:
         uuid = str(torch.cuda.get_device_properties(device).uuid)
-    except Exception:
+    except CUDA_ERRORS:
         return None
     return uuid if uuid.startswith(("GPU-", "MIG-")) else f"GPU-{uuid}"
 
 
-def gpu_state(label: str, gpu_id: str | None = None) -> dict:
-    """One labelled nvidia-smi snapshot. A field nvidia-smi cannot report is None, its reason goes to "errors"."""
-    record: dict = {"label": label, "utc": utc_now()}
+def _gpu_metrics(gpu_id: str | None) -> dict:
     for reasons in REASON_FIELDS:
         fields = (*GPU_FIELDS, reasons)
         try:
-            record.update(zip(fields, nvidia_smi(fields, gpu_id)))
-            return record
-        except (OSError, subprocess.TimeoutExpired) as error:  # no usable nvidia-smi
-            record["error"] = _error(error)
-            return record
-        except Exception:
-            pass
-    # This driver rejects some field: ask for one field at a time.
+            return dict(zip(fields, nvidia_smi(fields, gpu_id)))
+        except subprocess.CalledProcessError:
+            continue
+
+    # Check that the selected GPU exists before isolating unsupported fields.
+    if gpu_id:
+        nvidia_smi(("name",), gpu_id)
+    record: dict = {}
     errors = {}
-    for field in GPU_FIELDS:
-        try:
-            record[field] = nvidia_smi((field,), gpu_id)[0]
-        except Exception as error:
-            record[field], errors[field] = None, _error(error)
-    for field in REASON_FIELDS:
-        try:
-            record[field] = nvidia_smi((field,), gpu_id)[0]
-            break
-        except Exception as error:
-            reason_error = _error(error)
-    else:
-        record[REASON_FIELDS[0]], errors[REASON_FIELDS[0]] = None, reason_error
+    for names in [(field,) for field in GPU_FIELDS] + [REASON_FIELDS]:
+        for field in names:
+            try:
+                record[field] = nvidia_smi((field,), gpu_id)[0]
+                break
+            except subprocess.CalledProcessError as error:
+                message = _error(error)
+        else:
+            record[names[0]] = None
+            errors[names[0]] = message
     if errors:
         record["errors"] = errors
     return record
 
 
+def gpu_state(label: str, gpu_id: str | None = None) -> dict:
+    """Keep the measurement label and timestamp even when telemetry is unavailable."""
+    record = {"label": label, "utc": utc_now()}
+    try:
+        record.update(_gpu_metrics(gpu_id))
+    except COMMAND_ERRORS as error:
+        record["error"] = _error(error)
+    return record
+
+
 class GpuStateLog:
-    """Callable that appends labelled gpu_state() snapshots of one GPU to .records."""
+    """Record snapshots of the same CUDA device throughout a benchmark."""
 
     def __init__(self, device: torch.device | None = None) -> None:
         self.gpu_id = gpu_query_id(device)
-        if self.gpu_id is not None:
-            try:
-                nvidia_smi(("name",), self.gpu_id)
-            except Exception:  # nvidia-smi does not know this id: let it pick its first GPU
-                self.gpu_id = None
         self.records: list[dict] = []
 
     def __call__(self, label: str) -> None:
@@ -164,22 +165,17 @@ class GpuStateLog:
 def collect_environment(device: torch.device | None = None) -> dict:
     """Code version, software and GPU of this run."""
     gpu: dict = dict.fromkeys(("name", "capability", "sm_count", "total_memory_bytes", "driver"))
-    try:
+    with suppress(*CUDA_ERRORS):
         props = torch.cuda.get_device_properties(device)
         gpu.update(
             name=props.name, capability=[props.major, props.minor],
             sm_count=props.multi_processor_count, total_memory_bytes=props.total_memory,
         )
-    except Exception:
-        pass
-    try:
-        gpu["driver"] = nvidia_smi(("driver_version",))[0]
-    except Exception:
-        pass
-    try:
+    with suppress(*COMMAND_ERRORS):
+        gpu["driver"] = nvidia_smi(("driver_version",), gpu_query_id(device))[0]
+    cudnn = None
+    with suppress(RuntimeError, OSError):
         cudnn = torch.backends.cudnn.version()
-    except Exception:
-        cudnn = None
     return {
         "git": git_info(),
         "python": platform.python_version(),
@@ -188,8 +184,5 @@ def collect_environment(device: torch.device | None = None) -> dict:
         "cuda": torch.version.cuda,
         "cudnn": cudnn,
         "gpu": gpu,
-        "env": {
-            key: _scrub(value) for key, value in sorted(os.environ.items())
-            if key in ENV_VARS or key.startswith("TRITON_")
-        },
+        "env": {key: _scrub(os.environ[key]) for key in ENV_VARS if key in os.environ},
     }
