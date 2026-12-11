@@ -120,8 +120,10 @@ class FusedQuantizePackTests(unittest.TestCase):
     ) -> tuple[Tensor, Tensor, Tensor]:
         actual = quantize_pack_asymmetric(weight, group_size)
         for name, value, expected in zip(BUFFERS, actual, _reference(weight, group_size)):
+            # Row-major layout, not exact strides: a size-1 dim (K/G = 1 or N = 1) may carry any stride.
+            self.assertTrue(value.is_contiguous(), name)
             torch.testing.assert_close(
-                value, expected, rtol=0, atol=0, check_stride=True,
+                value, expected, rtol=0, atol=0,
                 msg=lambda m, name=name: f"{name}: {m}",
             )
         return actual
@@ -272,8 +274,9 @@ class FusedQuantizePackTests(unittest.TestCase):
             self.assertIsInstance(layer, W4Linear)
             self.assertFalse(layer.training)
             for name, reference in zip(BUFFERS, expected[path]):
+                self.assertTrue(getattr(layer, name).is_contiguous(), f"{path}.{name}")
                 torch.testing.assert_close(
-                    getattr(layer, name), reference, rtol=0, atol=0, check_stride=True,
+                    getattr(layer, name), reference, rtol=0, atol=0,
                     msg=lambda m, name=name, path=path: f"{path}.{name}: {m}",
                 )
 
